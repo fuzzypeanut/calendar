@@ -1,0 +1,715 @@
+use std::collections::{BTreeMap, HashMap};
+
+use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono_tz::Tz;
+use ical::{
+    parser::ical::component::{IcalEvent, IcalTimeZone, IcalTimeZoneTransitionType},
+    property::Property,
+};
+use serde_json::{Value, json};
+
+use crate::{Fault, INVALID, event::Details, series};
+
+const UNSUPPORTED: Fault = Fault(
+    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+    "UNSUPPORTED_ICALENDAR",
+    "This calendar contains an event, recurrence or timezone format that Calendar cannot import.",
+);
+
+pub(crate) struct Imported {
+    pub uid: String,
+    pub details: Details,
+    pub exceptions: BTreeMap<NaiveDate, Option<Details>>,
+    pub timezones: BTreeMap<String, String>,
+}
+
+fn parameter<'a>(property: &'a Property, name: &str) -> Option<&'a str> {
+    property
+        .params
+        .as_ref()?
+        .iter()
+        .find(|(key, _)| key == name)?
+        .1
+        .first()
+        .map(String::as_str)
+}
+
+fn property<'a>(event: &'a IcalEvent, name: &str) -> Option<&'a Property> {
+    event
+        .properties
+        .iter()
+        .find(|property| property.name == name)
+}
+
+fn value<'a>(event: &'a IcalEvent, name: &str) -> Option<&'a str> {
+    property(event, name)?.value.as_deref()
+}
+
+fn unescape(value: &str) -> Result<String, Fault> {
+    let mut decoded = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        decoded.push(if c == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => '\n',
+                Some(c @ ('\\' | ';' | ',')) => c,
+                _ => return Err(INVALID),
+            }
+        } else {
+            c
+        });
+    }
+    Ok(decoded)
+}
+
+fn unescape_address(value: &str) -> Result<String, Fault> {
+    let (scheme, address) = value.split_once(':').ok_or(UNSUPPORTED)?;
+    if !scheme.eq_ignore_ascii_case("mailto") {
+        return Err(UNSUPPORTED);
+    }
+    let mut bytes = Vec::with_capacity(address.len());
+    let mut stream = address.bytes();
+    while let Some(byte) = stream.next() {
+        if byte == b'%' {
+            let hex = |b| u8::from_str_radix(str::from_utf8(&[b]).ok()?, 16).ok();
+            let high = stream.next().and_then(hex).ok_or(INVALID)?;
+            let low = stream.next().and_then(hex).ok_or(INVALID)?;
+            bytes.push(high * 16 + low);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| INVALID)
+}
+
+fn date(value: &str) -> Result<NaiveDate, Fault> {
+    NaiveDate::parse_from_str(value, "%Y%m%d").map_err(|_| INVALID)
+}
+
+fn time(property: &Property, zone: Tz) -> Result<(NaiveDateTime, &'static str), Fault> {
+    let value = property.value.as_deref().ok_or(INVALID)?;
+    if let Some(utc) = value.strip_suffix('Z') {
+        let utc = NaiveDateTime::parse_from_str(utc, "%Y%m%dT%H%M%S")
+            .map_err(|_| INVALID)?
+            .and_utc();
+        let local = utc.with_timezone(&zone).naive_local();
+        let later = matches!(zone.from_local_datetime(&local), chrono::LocalResult::Ambiguous(_, b) if b == utc);
+        return Ok((local, if later { "later" } else { "earlier" }));
+    }
+    let local = NaiveDateTime::parse_from_str(value, "%Y%m%dT%H%M%S").map_err(|_| INVALID)?;
+    if parameter(property, "TZID").is_some_and(|name| name != zone.name()) {
+        return Err(UNSUPPORTED);
+    }
+    Ok((local, "earlier"))
+}
+
+fn schedule(event: &IcalEvent) -> Result<(Value, NaiveDate, Option<Tz>), Fault> {
+    let start = property(event, "DTSTART").ok_or(INVALID)?;
+    let end = property(event, "DTEND");
+    if parameter(start, "VALUE") == Some("DATE") {
+        let start = date(start.value.as_deref().ok_or(INVALID)?)?;
+        let end = match end {
+            Some(end) if parameter(end, "VALUE") == Some("DATE") => {
+                date(end.value.as_deref().ok_or(INVALID)?)?
+            }
+            Some(_) => return Err(UNSUPPORTED),
+            None if property(event, "DURATION").is_none() => start.succ_opt().ok_or(INVALID)?,
+            None => return Err(UNSUPPORTED),
+        };
+        return Ok((
+            json!({"kind":"allDay","start":start,"end":end}),
+            start,
+            None,
+        ));
+    }
+    let zone = match parameter(start, "TZID") {
+        Some(name) => name.parse::<Tz>().map_err(|_| UNSUPPORTED)?,
+        None if start
+            .value
+            .as_deref()
+            .is_some_and(|text| text.ends_with('Z')) =>
+        {
+            chrono_tz::UTC
+        }
+        None => return Err(UNSUPPORTED),
+    };
+    let (start, start_fold) = time(start, zone)?;
+    let (end, end_fold) = time(end.ok_or(UNSUPPORTED)?, zone)?;
+    Ok((
+        json!({"kind":"timed","start":start,"end":end,"timezone":zone.name(),"startFold":start_fold,"endFold":end_fold}),
+        start.date(),
+        Some(zone),
+    ))
+}
+
+fn repeat(rule: &str, start: NaiveDate, zone: Option<Tz>) -> Result<Value, Fault> {
+    let mut fields = HashMap::new();
+    for item in rule.split(';') {
+        let (name, value) = item.split_once('=').ok_or(INVALID)?;
+        if fields.insert(name, value).is_some() {
+            return Err(INVALID);
+        }
+    }
+    let frequency = match fields.remove("FREQ") {
+        Some("DAILY") => "daily",
+        Some("WEEKLY") => "weekly",
+        Some("MONTHLY") => "monthly",
+        Some("YEARLY") => "yearly",
+        _ => return Err(UNSUPPORTED),
+    };
+    let interval = fields
+        .remove("INTERVAL")
+        .unwrap_or("1")
+        .parse::<u16>()
+        .map_err(|_| INVALID)?;
+    let days = fields
+        .remove("BYDAY")
+        .map(|days| days.split(',').collect::<Vec<_>>())
+        .unwrap_or_default();
+    let month_mode = if frequency == "monthly" && !days.is_empty() {
+        "weekday"
+    } else {
+        "date"
+    };
+    let end = match (fields.remove("COUNT"), fields.remove("UNTIL")) {
+        (Some(count), None) => {
+            json!({"kind":"count","count":count.parse::<u16>().map_err(|_| INVALID)?})
+        }
+        (None, Some(until)) => {
+            let day = if let Some(zone) = zone {
+                let utc = NaiveDateTime::parse_from_str(until, "%Y%m%dT%H%M%SZ")
+                    .map_err(|_| UNSUPPORTED)?
+                    .and_utc();
+                utc.with_timezone(&zone).date_naive()
+            } else {
+                date(until)?
+            };
+            json!({"kind":"date","date":day})
+        }
+        (None, None) => json!({"kind":"never"}),
+        _ => return Err(UNSUPPORTED),
+    };
+    if !fields.is_empty() {
+        return Err(UNSUPPORTED);
+    }
+    let weekdays = if month_mode == "weekday" {
+        Vec::new()
+    } else {
+        days.clone()
+    };
+    let result = json!({"frequency":frequency,"interval":interval,"monthMode":month_mode,"weekdays":weekdays,"end":end});
+    if month_mode == "weekday" {
+        let native: crate::recurrence::Repeat =
+            serde_json::from_value(result.clone()).map_err(|_| UNSUPPORTED)?;
+        let native_rule = native.date_rule(start).map_err(|_| UNSUPPORTED)?;
+        if days.len() != 1
+            || native_rule
+                .split(';')
+                .find_map(|field| field.strip_prefix("BYDAY="))
+                != days.first().copied()
+        {
+            return Err(UNSUPPORTED);
+        }
+    }
+    Ok(result)
+}
+
+fn details(event: &IcalEvent) -> Result<Details, Fault> {
+    let (when, start, zone) = schedule(event)?;
+    if ["RDATE", "EXRULE"]
+        .iter()
+        .any(|name| property(event, name).is_some())
+    {
+        return Err(UNSUPPORTED);
+    }
+    let mut fields = json!({
+        "title":unescape(value(event,"SUMMARY").unwrap_or("Untitled event"))?,
+        "description":unescape(value(event,"DESCRIPTION").unwrap_or(""))?,
+        "location":unescape(value(event,"LOCATION").unwrap_or(""))?,
+        "when":when,
+        "visibility":{"kind":if matches!(value(event,"CLASS"),Some("PRIVATE" | "CONFIDENTIAL")) {"private"} else {"default"}},
+        "availability":if value(event,"TRANSP")==Some("TRANSPARENT") {"free"} else {"busy"},
+        "status":if value(event,"STATUS")==Some("TENTATIVE") {"tentative"} else {"confirmed"},
+    });
+    if let Some(rule) = value(event, "RRULE") {
+        fields["repeat"] = repeat(rule, start, zone)?;
+    }
+    let mut attendees = Vec::new();
+    for attendee in event
+        .properties
+        .iter()
+        .filter(|property| property.name == "ATTENDEE")
+    {
+        attendees.push(json!({"email":unescape_address(attendee.value.as_deref().ok_or(INVALID)?)?,
+            "role":if parameter(attendee,"ROLE")==Some("OPT-PARTICIPANT") {"optional"} else {"required"}}));
+    }
+    fields["attendees"] = json!(attendees);
+    let result: Details = serde_json::from_value(fields).map_err(|_| UNSUPPORTED)?;
+    if !result.valid_collaboration() {
+        return Err(INVALID);
+    }
+    series::validate_repeat(&result)?;
+    crate::routes::checked_bounds(&result)?;
+    Ok(result)
+}
+
+fn recurrence_date(
+    property: &Property,
+    value: &str,
+    master: &Details,
+    work: &mut usize,
+) -> Result<NaiveDate, Fault> {
+    if parameter(property, "RANGE").is_some() {
+        return Err(UNSUPPORTED);
+    }
+    let day = master.ical_occurrence_day(value).ok_or(INVALID)?;
+    if !master.recurrence_matches_bounded(day, value, parameter(property, "TZID"), work) {
+        return Err(UNSUPPORTED);
+    }
+    Ok(day)
+}
+
+fn timezone_definition(zone: &IcalTimeZone) -> Result<Option<(String, String)>, Fault> {
+    let key = zone
+        .properties
+        .iter()
+        .find(|property| property.name == "TZID")
+        .and_then(|property| property.value.as_deref())
+        .ok_or(INVALID)?;
+    if key.parse::<Tz>().is_err() {
+        // Unused custom definitions do not affect an event. A DTSTART that refers
+        // to a custom timezone is rejected by the native schedule parser.
+        return Ok(None);
+    }
+    let mut lines = vec!["BEGIN:VTIMEZONE".into(), format!("TZID:{key}")];
+    if zone.transitions.is_empty() || zone.transitions.len() > 128 {
+        return Err(UNSUPPORTED);
+    }
+    for transition in &zone.transitions {
+        let kind = match transition.transition {
+            IcalTimeZoneTransitionType::STANDARD => "STANDARD",
+            IcalTimeZoneTransitionType::DAYLIGHT => "DAYLIGHT",
+        };
+        lines.push(format!("BEGIN:{kind}"));
+        for required in ["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"] {
+            if transition
+                .properties
+                .iter()
+                .filter(|property| property.name == required)
+                .count()
+                != 1
+            {
+                return Err(UNSUPPORTED);
+            }
+        }
+        for property in &transition.properties {
+            if !matches!(
+                property.name.as_str(),
+                "DTSTART" | "TZOFFSETFROM" | "TZOFFSETTO" | "TZNAME" | "RRULE" | "RDATE"
+            ) {
+                continue;
+            }
+            let value = property.value.as_deref().ok_or(INVALID)?;
+            if value.len() > 8192 || value.chars().any(char::is_control) {
+                return Err(INVALID);
+            }
+            lines.push(format!("{}:{value}", property.name));
+        }
+        lines.push(format!("END:{kind}"));
+    }
+    lines.push("END:VTIMEZONE".into());
+    let mut definition = String::new();
+    crate::interchange::write_lines(&mut definition, lines);
+    Ok(Some((key.into(), definition)))
+}
+
+pub(crate) fn parse(input: &str, allow_empty: bool) -> Result<Vec<Imported>, Fault> {
+    if input.len() > 240 * 1024 || input.contains('\0') {
+        return Err(INVALID);
+    }
+    let mut calendar = ical::IcalParser::new(std::io::Cursor::new(
+        input.trim_start_matches('\u{feff}').as_bytes(),
+    ));
+    let document = calendar.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
+    if calendar.next().is_some()
+        || document.events.len() > 500
+        || (!allow_empty && document.events.is_empty())
+    {
+        return Err(INVALID);
+    }
+    let mut zones = BTreeMap::new();
+    for zone in &document.timezones {
+        if let Some((key, value)) = timezone_definition(zone)?
+            && zones.insert(key, value).is_some()
+        {
+            return Err(INVALID);
+        }
+    }
+    let mut grouped = BTreeMap::<String, (Option<IcalEvent>, Vec<IcalEvent>)>::new();
+    for event in document.events {
+        for field in [
+            "UID",
+            "RECURRENCE-ID",
+            "DTSTART",
+            "DTEND",
+            "RRULE",
+            "SUMMARY",
+            "STATUS",
+            "CLASS",
+        ] {
+            if event
+                .properties
+                .iter()
+                .filter(|property| property.name == field)
+                .count()
+                > 1
+            {
+                return Err(INVALID);
+            }
+        }
+        let uid = unescape(value(&event, "UID").ok_or(INVALID)?)?;
+        if uid.is_empty() || uid.len() > 255 || uid.chars().any(char::is_control) {
+            return Err(INVALID);
+        }
+        let (master, instances) = grouped.entry(uid).or_default();
+        if property(&event, "RECURRENCE-ID").is_some() {
+            instances.push(event);
+        } else if master.replace(event).is_some() {
+            return Err(INVALID);
+        }
+    }
+    let mut result = Vec::new();
+    let mut work = 100_000;
+    let mut timezone_bytes = 0;
+    for (uid, (master, instances)) in grouped {
+        let master = master.ok_or(UNSUPPORTED)?;
+        if value(&master, "STATUS") == Some("CANCELLED") {
+            return Err(UNSUPPORTED);
+        }
+        let base = details(&master)?;
+        let mut exceptions = BTreeMap::new();
+        for excluded in master
+            .properties
+            .iter()
+            .filter(|property| property.name == "EXDATE")
+        {
+            for value in excluded.value.as_deref().ok_or(INVALID)?.split(',') {
+                let day = recurrence_date(excluded, value, &base, &mut work)?;
+                if exceptions.insert(day, None).is_some() {
+                    return Err(INVALID);
+                }
+            }
+        }
+        for instance in instances {
+            let key = property(&instance, "RECURRENCE-ID").ok_or(INVALID)?;
+            let day = recurrence_date(key, key.value.as_deref().ok_or(INVALID)?, &base, &mut work)?;
+            let event = if value(&instance, "STATUS") == Some("CANCELLED") {
+                None
+            } else {
+                Some(details(&instance)?)
+            };
+            if exceptions.insert(day, event).is_some() {
+                return Err(INVALID);
+            }
+        }
+        let referenced = base.timezone().into_iter().chain(
+            exceptions
+                .values()
+                .filter_map(|detail| detail.as_ref().and_then(Details::timezone)),
+        );
+        let mut timezones = BTreeMap::new();
+        for zone in referenced {
+            if let Some(definition) = zones.get(zone.name())
+                && !timezones.contains_key(zone.name())
+            {
+                timezone_bytes += definition.len();
+                if timezone_bytes > 2 * 1024 * 1024 {
+                    return Err(crate::routes::RESULT_LIMIT);
+                }
+                timezones.insert(zone.name().to_owned(), definition.clone());
+            }
+        }
+        result.push(Imported {
+            uid,
+            details: base,
+            exceptions,
+            timezones,
+        });
+    }
+    Ok(result)
+}
+
+use crate::{
+    App, Claims, DENIED, actor,
+    event::Bounds,
+    routes::{REPLAY, STALE, checked_bounds, request_id},
+    sharing::{self, Access},
+};
+use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use sqlx::{PgConnection, postgres::types::PgRange, types::Json as DbJson};
+use std::sync::Arc;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Preview {
+    calendar_id: Option<Uuid>,
+    ics: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Commit {
+    calendar_id: Option<Uuid>,
+    ics: String,
+    decisions: BTreeMap<String, Decision>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "camelCase", deny_unknown_fields)]
+enum Decision {
+    Skip,
+    Create,
+    Replace { revision: i64 },
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct Existing {
+    pub id: Uuid,
+    revision: i64,
+    details: DbJson<Details>,
+}
+
+async fn scope(
+    app: &App,
+    db: &mut PgConnection,
+    who: &Claims,
+    calendar: Option<Uuid>,
+    lock: bool,
+) -> Result<(), Fault> {
+    if let Some(id) = calendar
+        && sharing::calendar_access(app, db, who, id, lock).await?.1 != Access::Owner
+    {
+        return Err(DENIED);
+    }
+    crate::subscriptions::check_writable(db, &who.organization_id, who.sub, calendar).await
+}
+
+pub(crate) async fn matching(
+    db: &mut PgConnection,
+    who: &Claims,
+    calendar: Option<Uuid>,
+    uid: &str,
+) -> Result<Option<Existing>, Fault> {
+    let native = uid
+        .strip_suffix("@calendar.fuzzypeanut")
+        .and_then(|value| value.parse::<Uuid>().ok());
+    let matches: Vec<Existing> = sqlx::query_as(
+        "SELECT id, revision, details FROM calendar_events
+         WHERE organization_id=$1 AND owner_id=$2 AND calendar_id IS NOT DISTINCT FROM $3::uuid
+         AND (ical_uid=$4 OR (ical_uid IS NULL AND id=$5)) LIMIT 2",
+    )
+    .bind(&who.organization_id)
+    .bind(who.sub)
+    .bind(calendar)
+    .bind(uid)
+    .bind(native)
+    .fetch_all(db)
+    .await?;
+    if matches.len() > 1 {
+        return Err(STALE);
+    }
+    Ok(matches.into_iter().next())
+}
+
+pub(crate) async fn preview(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: Result<Json<Preview>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Fault> {
+    let who = actor(&app, &headers).await?;
+    let Json(payload) = body.map_err(|_| INVALID)?;
+    let events = parse(&payload.ics, false)?;
+    let mut db = app.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *db)
+        .await?;
+    scope(&app, &mut db, &who, payload.calendar_id, false).await?;
+    let mut items = Vec::with_capacity(events.len());
+    for event in events {
+        let existing = matching(&mut db, &who, payload.calendar_id, &event.uid).await?;
+        items.push(json!({
+            "uid":event.uid, "title":event.details.title(), "date":event.details.date(),
+            "exceptions":event.exceptions.len(),
+            "existing":existing.map(|row|json!({"revision":row.revision,"title":row.details.title()})),
+        }));
+    }
+    db.commit().await?;
+    Ok(Json(json!({"items":items})))
+}
+
+pub(crate) type StoredBounds = (
+    Option<PgRange<chrono::DateTime<Utc>>>,
+    Option<PgRange<NaiveDate>>,
+);
+
+pub(crate) fn stored_bounds(details: &Details) -> Result<StoredBounds, Fault> {
+    Ok(match checked_bounds(details)? {
+        Bounds::Timed(start, end) => (Some((start..end).into()), None),
+        Bounds::AllDay(start, end) => (None, Some((start..end).into())),
+    })
+}
+
+pub(crate) async fn commit(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    bytes: Bytes,
+) -> Result<Json<Value>, Fault> {
+    let who = actor(&app, &headers).await?;
+    let key = request_id(&headers)?;
+    let digest = Sha256::digest(&bytes);
+    let payload: Commit = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    let events = parse(&payload.ics, false)?;
+    if events.len() != payload.decisions.len()
+        || events
+            .iter()
+            .any(|event| !payload.decisions.contains_key(&event.uid))
+    {
+        return Err(INVALID);
+    }
+    let mut tx = app.db.begin().await?;
+    scope(&app, &mut tx, &who, payload.calendar_id, true).await?;
+    // Personal and named calendar imports use the same actor-local transaction lock.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!(
+            "calendar-import:{}:{}",
+            who.organization_id, who.sub
+        ))
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<(Vec<u8>, i32)> = sqlx::query_as(
+        "SELECT digest, applied FROM calendar_ical_import_requests
+         WHERE organization_id=$1 AND owner_id=$2 AND request_id=$3",
+    )
+    .bind(&who.organization_id)
+    .bind(who.sub)
+    .bind(key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((old, applied)) = existing {
+        return if old == digest[..] {
+            Ok(Json(json!({"applied":applied})))
+        } else {
+            Err(REPLAY)
+        };
+    }
+    let mut applied = 0_i32;
+    for mut event in events {
+        let decision = payload.decisions.get(&event.uid).ok_or(INVALID)?;
+        if matches!(decision, Decision::Skip) {
+            continue;
+        }
+        let found = matching(&mut tx, &who, payload.calendar_id, &event.uid).await?;
+        event.details.calendar_id = payload.calendar_id;
+        let (id, revision) = match (decision, found) {
+            (Decision::Create, None) => (Uuid::new_v4(), 1),
+            (Decision::Replace { revision }, Some(old)) if revision == &old.revision => {
+                // Imported content must not widen the existing event's disclosure.
+                event.details.visibility = old.details.visibility.clone();
+                (
+                    old.id,
+                    old.revision.checked_add(1).ok_or(INVALID)?,
+                )
+            }
+            _ => return Err(STALE),
+        };
+        store_event(&mut tx,&who,payload.calendar_id,event,id,revision,None,&digest[..]).await?;
+        applied += 1;
+    }
+    sqlx::query(
+        "INSERT INTO calendar_ical_import_requests (organization_id,owner_id,request_id,digest,applied)
+         VALUES ($1,$2,$3,$4,$5)",
+    ).bind(&who.organization_id).bind(who.sub).bind(key).bind(&digest[..]).bind(applied).execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Json(json!({"applied":applied})))
+}
+
+pub(crate) async fn store_event(
+    db: &mut PgConnection, who: &Claims, calendar: Option<Uuid>, mut event: Imported,
+    id: Uuid, revision: i64, dav_name: Option<&str>, digest: &[u8],
+) -> Result<(), Fault> {
+    let operation = if revision == 1 { "create" } else { "update" };
+    event.details.calendar_id = calendar;
+    let (timed, all_day) = stored_bounds(&event.details)?;
+    let affected = if operation == "create" {
+        sqlx::query(
+            "INSERT INTO calendar_events
+             (organization_id,owner_id,id,calendar_id,ical_uid,details,timed,all_day,ical_timezones,dav_name)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
+        ).bind(&who.organization_id).bind(who.sub).bind(id).bind(calendar).bind(&event.uid)
+            .bind(DbJson(event.details.clone())).bind(timed).bind(all_day).bind(DbJson(&event.timezones)).bind(dav_name).execute(&mut *db).await?
+    } else {
+        sqlx::query(
+            "UPDATE calendar_events SET revision=$4,ical_uid=$5,details=$6,timed=$7,all_day=$8,ical_timezones=$9,recurrence_cutoff=NULL
+             WHERE organization_id=$1 AND owner_id=$2 AND id=$3 AND revision=$4-1",
+        ).bind(&who.organization_id).bind(who.sub).bind(id).bind(revision).bind(&event.uid)
+            .bind(DbJson(event.details.clone())).bind(timed).bind(all_day).bind(DbJson(&event.timezones)).execute(&mut *db).await?
+    };
+    if affected.rows_affected() != 1 {
+        return Err(STALE);
+    }
+    let private_exceptions: Vec<(NaiveDate, DbJson<crate::event::Visibility>)> =
+        sqlx::query_as(
+            "SELECT occurrence_date, details->'visibility' FROM calendar_event_overrides
+         WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3
+         AND details->'visibility'->>'kind' IN ('private','custom')",
+        )
+        .bind(&who.organization_id)
+        .bind(who.sub)
+        .bind(id)
+        .fetch_all(&mut *db)
+        .await?;
+    let private_exceptions: BTreeMap<_, _> = private_exceptions.into_iter().collect();
+    sqlx::query("DELETE FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3")
+        .bind(&who.organization_id).bind(who.sub).bind(id).execute(&mut *db).await?;
+    for (date, mut details) in event.exceptions {
+        if let Some(details) = &mut details {
+            details.calendar_id = calendar;
+            details.repeat = None;
+            if let Some(privacy) = private_exceptions.get(&date) {
+                details.visibility = privacy.0.clone();
+            } else if operation == "update"
+                && !matches!(event.details.visibility, crate::event::Visibility::Default)
+            {
+                details.visibility = event.details.visibility.clone();
+            }
+        }
+        let (timed, all_day) = details
+            .as_ref()
+            .map(stored_bounds)
+            .transpose()?
+            .unwrap_or_default();
+        sqlx::query(
+            "INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date,details,timed,all_day)
+             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        ).bind(&who.organization_id).bind(who.sub).bind(id).bind(date).bind(details.map(DbJson))
+            .bind(timed).bind(all_day).execute(&mut *db).await?;
+    }
+    sqlx::query(
+        "INSERT INTO calendar_event_changes
+         (organization_id,owner_id,request_id,request_digest,event_id,revision,operation)
+         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(&who.organization_id)
+    .bind(who.sub)
+    .bind(Uuid::new_v4())
+    .bind(digest)
+    .bind(id)
+    .bind(revision)
+    .bind(operation)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}

@@ -1,0 +1,305 @@
+import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
+import assert from 'node:assert/strict'
+import { chromium } from 'playwright-core'
+
+// Exercise the built mount module with a test-only Shell request fixture.
+// This test does not cover Authorization, database persistence or admission.
+const module = await readFile(new URL('./main.js', import.meta.url))
+const styles = new Map(await Promise.all(['tokens.css', 'workspace.css', 'public.css'].map(async filename => [
+  '/' + filename, await readFile(new URL('./' + filename, import.meta.url))
+])))
+const mailAccount = 'd2917873-209e-4fd6-8ddc-68dee5cb37e8'
+const mailOperation = '9848997e-67a1-46d3-92dd-e04b73a14361'
+const receivedUid = 'received@example.test'
+const receivedMessage = 'b7ea5d1f-70cd-44a8-8396-81a7f679b7dd'
+const receivedIcs = ['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VEVENT','UID:'+receivedUid,
+  'SUMMARY:Received fixture','DTSTART;VALUE=DATE:20261208','DTEND;VALUE=DATE:20261209','END:VEVENT','END:VCALENDAR',''].join('\r\n')
+const responses = []
+const retries = []
+const server = createServer(async (request, response) => {
+  if (request.url?.startsWith('/api/v1/plugins/org.example.mail/scheduling/')) {
+    const path = request.url.split('/scheduling/')[1]
+    const payload = path === 'senders' ? {items:[{accountId:mailAccount,address:'organizer@example.test',displayName:'Organizer'}]}
+      : {submission:{status:path.startsWith('message/resubmit')?'queued':'unknown',errorCode:null}}
+    if (path.startsWith('message/resubmit')) {
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      retries.push(JSON.parse(Buffer.concat(chunks).toString()))
+    }
+    response.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(payload))
+    return
+  }
+  if (request.url?.startsWith('/api/v1/plugins/org.example.mail/')) {
+    const path = new URL(request.url,'http://fixture').pathname.split('org.example.mail')[1]
+    const payload = path === '/messages' ? {items:[{id:receivedMessage,subject:'Received fixture'}]}
+      : path === '/message' ? {body:{invitation:{method:'REQUEST',uid:receivedUid,summary:'Received fixture',
+          organizer:'other@example.test',attendees:[{address:'organizer@example.test'}]}},
+          allAttachments:[{index:0,content_type:'text/calendar',size:receivedIcs.length}]}
+      : path === '/attachment' ? {data:Buffer.from(receivedIcs).toString('base64'),size:receivedIcs.length,contentType:'text/calendar',done:true}
+      : {submission:'fixture-queued',response:'ACCEPTED'}
+    if (path === '/invitation/respond') {
+      const chunks = []
+      for await (const chunk of request) chunks.push(chunk)
+      responses.push(JSON.parse(Buffer.concat(chunks).toString()))
+    }
+    response.writeHead(path === '/invitation/respond' ? 202 : 200,{'Content-Type':'application/json'}).end(JSON.stringify(payload))
+    return
+  }
+  if (request.url?.startsWith('/api/v1/plugins/org.example.contacts/suggestions?')) {
+    assert.equal(request.headers['x-fp-organization'], 'test')
+    response.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({
+      items:[{name:'Frank Fixture',email:'frank@example.test'}]
+    }))
+    return
+  }
+  if (request.url === '/main.js') {
+    response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(module)
+    return
+  }
+  if (styles.has(request.url)) {
+    response.writeHead(200, { 'Content-Type': 'text/css' }).end(styles.get(request.url))
+    return
+  }
+  response.writeHead(200, { 'Content-Type': 'text/html' }).end(`
+    <link rel="stylesheet" href="/tokens.css">
+    <main></main><script type="module">
+      import { mount } from '/main.js'
+      const entries = new Map()
+      const calendars = new Map()
+      let lastWrite
+      const controller = new AbortController()
+      const subscribers = new Set()
+      let bindings = {}
+      function setBinding(id, enabled) {
+        if (enabled) bindings[id] = '1.0.0'
+        else delete bindings[id]
+        for (const listener of subscribers) listener({...bindings})
+      }
+      window.setContactsBinding = enabled => setBinding('org.example.contacts.lookup', enabled)
+      window.setMailBinding = () => setBinding('org.example.mail.scheduling', true)
+      await mount(document.querySelector('main'), {
+        organization: 'test', signal: controller.signal,
+        subscribeOptionalCapabilities(listener) {
+          subscribers.add(listener)
+          listener({...bindings})
+          return () => subscribers.delete(listener)
+        },
+        async request(path, options) {
+          if (path === '/calendars') {
+            if (!options?.method) return [...calendars.values()]
+            const calendar = JSON.parse(options.body)
+            calendars.set(calendar.id, {...calendar, access:'owner'})
+            return calendar
+          }
+          if (path === '/preferences') {
+            if (options?.method === 'POST') {
+              const {start, end, showTime} = JSON.parse(options.body)
+              window.schedulingPreferences = {start, end, showTime}
+            }
+            return window.schedulingPreferences ?? null
+          }
+          if (path === '/import/preview') {
+            return {items:[{uid:'${receivedUid}',title:'Received fixture',date:'2026-12-08',exceptions:0,existing:null}]}
+          }
+          if (path === '/import') {
+            window.importedInvitation = JSON.parse(options.body)
+            return {applied:1}
+          }
+          if (path.startsWith('/availability?')) return []
+          if (path === '/invitations') return []
+          if (path.startsWith('/invitations?')) return {responses:{},emailDelivery:'unavailable'}
+          if (path.startsWith('/mail-scheduling?')) return {
+            operations:[{operationId:'${mailOperation}',accountId:'${mailAccount}',method:'REQUEST',recipients:['someone@example.test'],
+              calendar:'VCALENDAR\\r\\nSEQUENCE:1\\r\\nEND:VCALENDAR'}],
+            organizer:{accountId:'${mailAccount}',cancelled:false},responses:[]
+          }
+          if (!options?.method) return [...entries.values()]
+          if (!options.headers['Idempotency-Key']) throw Error('Missing request ID')
+          const change = JSON.parse(options.body)
+          lastWrite = change
+          if (change.revision && options.headers['If-Match'] !== '"' + change.revision + '"') throw Error('Missing revision precondition')
+          const id = change.id || crypto.randomUUID()
+          const revision = (change.revision || 0) + 1
+          if (change.operation === 'delete') entries.delete(id)
+          else {
+            const when = change.details.when
+            const timed = when.kind === 'timed'
+            entries.set(id, {id, revision, details: change.details,
+              start: timed ? when.start + 'Z' : null, end: timed ? when.end + 'Z' : null})
+          }
+          return {id, revision}
+        }
+      })
+      window.readLastWrite = () => lastWrite
+    </script>`)
+})
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+const browser = await chromium.launch({ args: ['--no-sandbox'] })
+try {
+  const page = await browser.newPage({ timezoneId: 'UTC', viewport: { width: 1280, height: 900 } })
+  page.setDefaultTimeout(8000)
+  const failures = []
+  page.on('pageerror', error => failures.push(error.message))
+  await page.goto('http://127.0.0.1:' + server.address().port)
+  await page.getByRole('button', { name: 'New event', exact: true }).click()
+  await page.getByLabel('Title').fill('Household meeting')
+  await page.getByRole('button', { name: 'More options' }).click()
+  await page.getByLabel('Location').fill('Library')
+  await page.getByLabel('Description').fill('Bring the agenda')
+  await page.getByLabel('Attendee email or name').fill('manual@example.test')
+  await page.getByLabel('Attendee role').selectOption('optional')
+  await page.getByRole('button', { name: 'Add', exact: true }).click()
+  await page.evaluate(() => window.setContactsBinding(true))
+  await page.getByLabel('Attendee email or name').fill('Frank')
+  const suggestion = page.getByRole('button', { name: 'Frank Fixture · frank@example.test' })
+  await suggestion.waitFor()
+  await page.evaluate(() => window.setContactsBinding(false))
+  await suggestion.waitFor({state:'hidden'})
+  await page.evaluate(() => window.setContactsBinding(true))
+  await page.getByLabel('Attendee role').selectOption('required')
+  await suggestion.click()
+  const attendeeAccount = '46de3c9a-04d8-41ce-a54e-dde67e4dcbac'
+  await page.getByLabel('Organization account ID for frank@example.test').fill(attendeeAccount)
+  await page.getByLabel('5 minutes before', {exact:true}).check()
+  await page.getByLabel('30 minutes before', {exact:true}).check()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const collaborative = await page.evaluate(() => window.readLastWrite())
+  assert.deepEqual(collaborative.details.attendees, [
+    {email:'manual@example.test',role:'optional'}, {email:'frank@example.test',role:'required',accountId:attendeeAccount}
+  ])
+  assert.deepEqual(collaborative.details.reminders,[5,30])
+  await page.getByLabel('Calendar settings',{exact:true}).press('Enter')
+  await page.getByRole('button', { name: 'Working hours', exact: true }).click()
+  await page.getByLabel('Working day starts').fill('10:00')
+  await page.getByLabel('Working day ends').fill('11:00')
+  await page.getByLabel('Show current-time indicator').uncheck()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('dialog', {name:'Working hours'}).waitFor({state:'hidden'})
+  assert.deepEqual(await page.evaluate(() => window.schedulingPreferences), {start:600,end:660,showTime:false})
+  await page.getByRole('button', { name: 'Find a meeting time', exact: true }).click()
+  const assistance = page.getByRole('dialog', {name:'Scheduling assistance'})
+  await assistance.getByRole('button', {name:'10:00', exact:true}).click()
+  assert.match(await page.getByLabel('Start', {exact:true}).inputValue(), /T10:00/)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: 'Invitations', exact: true }).click()
+  await page.getByText('No invitations.', {exact:true}).waitFor()
+  await page.evaluate(() => window.setMailBinding())
+  await page.getByRole('button',{name:'Check Mail Inbox',exact:true}).click()
+  await page.getByRole('heading',{name:'Received fixture',exact:true}).waitFor()
+  await page.getByRole('button',{name:'Accept',exact:true}).click()
+  await page.getByText('Mail queued your response. Check Mail for delivery status.',{exact:true}).waitFor()
+  assert.deepEqual(responses,[{message:receivedMessage,response:'accept'}])
+  await page.getByRole('button',{name:'Add to Calendar',exact:true}).click()
+  await page.getByText('The invitation was added to your personal calendar.',{exact:true}).waitFor()
+  assert.deepEqual(await page.evaluate(() => window.importedInvitation),
+    {ics:receivedIcs,decisions:{[receivedUid]:{action:'create'}}})
+  await page.keyboard.press('Escape')
+  const event = page.getByRole('button', { name: /^Household meeting,/ })
+  await event.waitFor()
+  for (const view of ['day', 'month', 'agenda', 'week']) {
+    await page.getByLabel('View', { exact: true }).selectOption(view)
+    await event.waitFor()
+  }
+  await event.press('Enter')
+  assert.equal(await page.getByLabel('Location').inputValue(), 'Library')
+  await page.evaluate(() => window.setMailBinding())
+  await page.getByRole('button',{name:'Check Mail accounts and delivery'}).click()
+  await page.getByText(/Possibly sent/).waitFor()
+  page.once('dialog', dialogue => dialogue.dismiss())
+  await page.getByRole('button',{name:'Resubmit',exact:true}).click()
+  assert.deepEqual(retries, [])
+  const queued = page.waitForResponse(response => response.url().includes('/scheduling/message/resubmit?'))
+  page.once('dialog', dialogue => dialogue.accept())
+  await page.getByRole('button',{name:'Resubmit',exact:true}).click()
+  assert.equal((await queued).status(), 200)
+  assert.deepEqual(retries, [{confirmPossibleDuplicate:true}])
+  await page.getByLabel('Title').fill('Budget review')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('button', { name: /^Budget review,/ }).waitFor()
+  await page.getByLabel('View', { exact: true }).selectOption('day')
+  const first = page.getByRole('button', { name: /New event on .* at 10:00/ })
+  const last = page.getByRole('button', { name: /New event on .* at 11:00/ })
+  await first.scrollIntoViewIfNeeded()
+  const from = await first.boundingBox()
+  const to = await last.boundingBox()
+  await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(to.x + to.width / 2, to.y + to.height / 2, { steps: 4 })
+  await page.mouse.up()
+  assert.match(await page.getByLabel('Start', { exact: true }).inputValue(), /T10:00/)
+  assert.match(await page.getByLabel('End', { exact: true }).inputValue(), /T11:30/)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: /New all-day event on/ }).click()
+  assert.equal(await page.getByLabel('All day').isChecked(), true)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  const budget = page.getByRole('button', { name: /^Budget review,/ })
+  await budget.dragTo(last)
+  await budget.click()
+  assert.match(await page.getByLabel('Start', { exact: true }).inputValue(), /T11:00/)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  const resize = page.getByRole('button', { name: 'Change duration of Budget review' })
+  await resize.dragTo(page.getByRole('button', { name: /New event on .* at 12:30/ }))
+  await budget.click()
+  assert.match(await page.getByLabel('End', { exact: true }).inputValue(), /T13:00/)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.setViewportSize({ width: 320, height: 800 })
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+  const workspace = page.locator('.calendar')
+  const light = await workspace.evaluate(node => getComputedStyle(node).backgroundColor)
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark' })
+  assert.notEqual(await workspace.evaluate(node => getComputedStyle(node).backgroundColor), light)
+  await page.getByLabel('View', { exact: true }).selectOption('agenda')
+  await page.getByRole('button', { name: /^Budget review,/ }).click()
+  page.once('dialog', dialog => dialog.accept())
+  await page.getByRole('button', { name: 'Delete', exact: true }).click()
+  await page.getByText('No events in this date range.').waitFor()
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.getByRole('button', { name: 'New calendar', exact: true }).click()
+  await page.getByLabel('Calendar name').fill('Family')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const family = page.getByRole('checkbox', { name: 'Family' })
+  await family.waitFor()
+  await page.getByRole('button', { name: 'New event', exact: true }).click()
+  await page.getByLabel('Title').fill('Family reminder')
+  await page.getByRole('button', { name: 'More options' }).click()
+  await page.getByLabel('Event calendar', { exact: true }).selectOption({ label: 'Family' })
+  await page.getByLabel('Repeat', { exact: true }).selectOption('otherDay')
+  await page.getByLabel('Ends', { exact: true }).selectOption('count')
+  await page.getByLabel('Occurrences').fill('3')
+  await page.getByLabel('Timezone', { exact: true }).fill('New York · America')
+  const starts = page.getByLabel('Start', { exact: true })
+  const originalStart = await starts.inputValue()
+  await starts.fill('2026-11-01T01:30')
+  await page.getByLabel('Repeated start time', { exact: true }).waitFor()
+  await starts.fill(originalStart)
+  await page.getByLabel('Repeated start time', { exact: true }).waitFor({ state:'hidden' })
+  await page.getByRole('button', { name:'Save', exact:true }).click()
+  const reminder = page.getByRole('button', { name:/^Family reminder,/ })
+  await reminder.waitFor()
+  await family.uncheck()
+  await reminder.waitFor({ state:'hidden' })
+  await family.check()
+  await reminder.waitFor()
+  const submitted = await page.evaluate(() => window.readLastWrite())
+  assert.deepEqual(submitted.details.repeat, { frequency:'daily', interval:2, end:{ kind:'count', count:3 } })
+  assert.equal(submitted.details.when.timezone, 'America/New_York')
+  await page.getByRole('button', { name:'New event', exact:true }).click()
+  await page.getByLabel('Title').fill('Due now fixture')
+  await page.getByRole('button', { name:'More options', exact:true }).click()
+  const minute = new Date().toISOString().slice(0, 16)
+  const ending = new Date(Date.now() + 30 * 60000).toISOString().slice(0, 16)
+  await page.getByLabel('Start', { exact:true }).fill(minute)
+  await page.getByLabel('End', { exact:true }).fill(ending)
+  await page.getByLabel('At start', { exact:true }).check()
+  await page.getByRole('button', { name:'Save', exact:true }).click()
+  const notifications = page.getByLabel('Event reminders')
+  await notifications.getByText('Due now fixture', { exact:true }).waitFor()
+  await notifications.getByRole('button', { name:'Dismiss reminder', exact:true }).click()
+  await notifications.waitFor({ state:'hidden' })
+  assert.deepEqual(failures, [])
+  console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
+} finally {
+  await browser.close()
+  server.close()
+}

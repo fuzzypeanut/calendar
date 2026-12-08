@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${CALENDAR_IMAGE:?Set CALENDAR_IMAGE to the qualified Calendar backend image}"
+root=$(mktemp -d /tmp/fp-calendar-service.XXXXXXXX)
+project="fp-calendar-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
+export FP_SECRETS_DIR="$root"
+postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+authorization=${CALENDAR_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
+audit=${CALENDAR_AUDIT_IMAGE:-fuzzypeanut-audit:controlled-0004}
+network="${project}_postgres"
+compose_args=(-p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml)
+if [[ -n "${CALENDAR_TEST_SUBNET:-}" ]]; then
+    [[ "$CALENDAR_TEST_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]
+    cat >"$root/network.yaml" <<YAML
+networks:
+  postgres:
+    ipam:
+      config:
+        - subnet: $CALENDAR_TEST_SUBNET
+YAML
+    compose_args+=(-f "$root/network.yaml")
+fi
+compose() { docker compose "${compose_args[@]}" "$@"; }
+cleanup() {
+    docker rm -f "$project-api" "$project-feed" "$project-authorization" "$project-audit" "$project-identity" >/dev/null 2>&1 || true
+    compose down --volumes >/dev/null 2>&1 || true
+    docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
+    rmdir "$root"
+}
+trap cleanup EXIT
+docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+    --entrypoint sh "$postgres" /tests/make-fixtures.sh
+fixture() {
+    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" \
+        -v "$PWD/components/calendar/tests:/tests:ro" "$python" python -B /tests/service.py "$@"
+}
+compose up -d --wait postgres
+fixture prepare
+compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
+    sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
+    sh /etc/fp/provision-db.sh calendar /fixture/second-migration /fixture/second-runtime >/dev/null
+    sh /etc/fp/provision-db.sh audit /fixture/third-migration /fixture/third-runtime >/dev/null'
+command_as_migrator() {
+    local db=$1 image=$2
+    shift 2
+    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture:ro" \
+        -e "FP_DATABASE_URL_FILE=/fixture/$db-migration" "$image" "$@"
+}
+command_as_migrator authorization "$authorization" migrate
+command_as_migrator authorization "$authorization" workload-key admit calendar-test identity-fixture /fixture/identity-fixture.pub
+command_as_migrator authorization "$authorization" workload-key admit calendar-test "fp.workload.$(printf '%064d' 0)" /fixture/readiness.pub
+for org in calendar-test different-organization; do
+    command_as_migrator authorization "$authorization" install-policy calendar-test "$org" 0 "/fixture/policy-$org"
+done
+command_as_migrator audit "$audit" migrate
+command_as_migrator audit "$audit" workload-key admit calendar-test calendar-audit-fixture /fixture/calendar-audit-fixture.pub
+if [[ -n "${CALENDAR_UPGRADE_IMAGE:-}" ]]; then
+    command_as_migrator calendar "$CALENDAR_UPGRADE_IMAGE" migrate
+    compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_migration PGPASSWORD="$(cat /fixture/second-migration)"
+        psql -X -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
+INSERT INTO calendar_events (organization_id, owner_id, id, details, all_day)
+VALUES ('calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','00000000-0000-0000-0000-000000000001',
+    '{"title":"Increment 1 fixture","description":"","location":"","when":{"kind":"allDay","start":"2026-01-04","end":"2026-01-05"}}',
+    daterange('2026-01-04','2026-01-05'));
+SQL
+fi
+command_as_migrator calendar "$CALENDAR_IMAGE" migrate
+source components/deploy/tests/sharing-identity-stub.sh
+start_sharing_identity "$root" "$project" "$network" "$postgres" "$python"
+docker run -d --name "$project-authorization" --network "$network" --network-alias fp-client \
+    --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
+    -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
+    -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
+    -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key \
+    -e FP_GROUP_CHECK_POLICY_FILE=/fixture/group-admission.json -e FP_WORKLOAD_TRUST_FILE=/run/fp/authorization-trust -e FP_INSTALLATION_CEILING_FILE=/run/fp/ceiling "$authorization" >/dev/null
+# Authorization and Audit share a fixture DNS name via the test TLS SANs. Distinct
+# loopback ports in the same container network namespace keep DNS deterministic.
+docker run -d --name "$project-audit" --network "container:$project-authorization" \
+    --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/audit-runtime \
+    -e FP_WORKLOAD_TRUST_FILE=/run/fp/audit-trust -e FP_AUDIT_LISTEN=0.0.0.0:9443 "$audit" >/dev/null
+egress=()
+if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then
+    feed_ip=$(docker inspect "$project-authorization" --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
+    fixture subscription-setup "$feed_ip"
+    docker run -d --name "$project-feed" --network "container:$project-authorization" \
+        --user 999:999 -v "$root/client:/fixture:ro" -v "$PWD/components/calendar/tests:/tests:ro" "$python" \
+        python -B /tests/subscription_fixture.py >/dev/null
+    egress=(-v "$root/client/subscription-policy.json:/run/fp/application/egress/calendar-subscriptions.json:ro")
+fi
+docker run -d --name "$project-api" --network "$network" --network-alias client \
+    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" \
+    -v "$root/client:/fixture:ro" "${egress[@]}" "$CALENDAR_IMAGE" >/dev/null
+docker stop "$project-audit" >/dev/null
+fixture changes
+docker restart "$project-api" >/dev/null
+fixture after-restart
+if [[ -n "${CALENDAR_UPGRADE_IMAGE:-}" ]]; then
+    fixture legacy-event
+fi
+docker start "$project-audit" >/dev/null
+for _ in $(seq 1 20); do
+    if compose exec -T postgres sh -ec 'export PGUSER=fp_audit_runtime PGPASSWORD="$(cat /fixture/third-runtime)"
+        exec psql -XAt -v ON_ERROR_STOP=1 -d fp_audit' <<'SQL' | grep -qx 2
+SELECT count(*) FROM audit_record
+WHERE organization = 'calendar-test'
+AND payload->>'actorId' = 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+AND payload->>'action' IN ('org.example.calendar.event.create', 'org.example.calendar.event.update')
+AND payload::text NOT LIKE '%Private%' AND payload::text NOT LIKE '%Confidential%';
+SQL
+    then
+        echo 'PASS real platform Audit delivery after outage and restart, with actor attribution and metadata only'
+        if [[ "${CALENDAR_INCREMENT_TWO:-0}" == 1 ]]; then
+            fixture increment-two
+            if [[ "${CALENDAR_GROUP_TEST:-0}" == 1 ]]; then
+                fixture group-sharing
+                command_as_migrator authorization "$authorization" install-policy calendar-test calendar-test 1 /fixture/policy-withdrawn
+                fixture group-withdrawn
+            fi
+        fi
+        if [[ "${CALENDAR_INCREMENT_THREE:-0}" == 1 ]]; then
+            fixture collaboration-create
+            docker restart "$project-api" >/dev/null
+            fixture collaboration-after-restart
+            replies=0
+            for _ in $(seq 1 20); do
+                replies=$(compose exec -T postgres sh -ec 'export PGUSER=fp_audit_runtime PGPASSWORD="$(cat /fixture/third-runtime)"
+                    exec psql -XAt -v ON_ERROR_STOP=1 -d fp_audit' <<'SQL'
+SELECT count(*) FROM audit_record
+WHERE organization='calendar-test' AND payload->>'action'='org.example.calendar.event.invitation.update'
+AND payload->>'actorId'='46de3c9a-04d8-41ce-a54e-dde67e4dcbac'
+AND payload::text NOT LIKE '%example.test%';
+SQL
+)
+                if [[ "$replies" == 3 ]]; then break; fi
+                sleep 1
+            done
+            [[ "$replies" == 3 ]]
+            echo 'PASS three actor-attributed RSVP Audit records without attendee addresses'
+        fi
+        if [[ "${CALENDAR_MAIL_TEST:-0}" == 1 ]]; then fixture mail-scheduling; fi
+        if [[ "${CALENDAR_MEASURE:-0}" == 1 ]]; then
+            compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_migration PGPASSWORD="$(cat /fixture/second-migration)"
+                psql -X -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
+INSERT INTO calendar_events (organization_id, owner_id, id, details, all_day)
+SELECT 'calendar-test', 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e', gen_random_uuid(),
+    jsonb_build_object('title', 'Load fixture ' || item, 'description', '', 'location', '',
+        'when', jsonb_build_object('kind', 'allDay', 'start', day, 'end', day + 1)),
+    daterange(day, day + 1)
+FROM generate_series(1, 6600) item
+CROSS JOIN LATERAL (SELECT date '2026-12-07' + (item - 1) / 50 + CASE WHEN item > 300 THEN 1 ELSE 0 END AS day) AS start_date;
+ANALYZE calendar_events;
+SQL
+            if [[ "${CALENDAR_RECURRING_LOAD:-0}" == 1 ]]; then
+                compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_migration PGPASSWORD="$(cat /fixture/second-migration)"
+                    psql -X -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
+INSERT INTO calendar_events (organization_id,owner_id,id,details,all_day)
+SELECT 'calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),
+    jsonb_build_object('title','Recurring fixture ' || item,'description','','location','',
+        'when',jsonb_build_object('kind','allDay','start','2026-01-05','end','2026-01-06'),
+        'repeat',jsonb_build_object('frequency',CASE WHEN item <= 20 THEN 'daily' ELSE 'weekly' END,
+            'interval',1,'end',jsonb_build_object('kind','never'))),
+    daterange('2026-01-05','2026-01-06')
+FROM generate_series(1,60) AS item;
+INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date)
+SELECT organization_id,owner_id,id,'2026-12-07' FROM calendar_events
+WHERE details ? 'repeat' ORDER BY id LIMIT 10;
+ANALYZE calendar_events;
+SQL
+                fixture measure-recurrence
+            else
+                fixture measure
+            fi
+            docker stats --no-stream --format '{{.Name}} memory {{.MemUsage}} CPU {{.CPUPerc}}' \
+                "$project-api" "$project-authorization" "$project-audit" "$project-identity" "${project}-postgres-1"
+        fi
+        if [[ "${CALENDAR_INTERCHANGE_TEST:-0}" == 1 ]]; then fixture interchange; fi
+        if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then fixture subscriptions; fi
+        if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav; fi
+        exit 0
+    fi
+    sleep 1
+done
+docker logs "$project-api"
+docker logs "$project-audit"
+exit 1

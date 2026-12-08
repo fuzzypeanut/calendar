@@ -1,0 +1,307 @@
+mod audit;
+mod calendars;
+mod dav;
+mod event;
+mod invitations;
+mod interchange;
+mod interchange_import;
+mod mail_scheduling;
+mod preferences;
+mod recurrence;
+mod routes;
+mod series;
+mod sharing;
+mod subscriptions;
+
+use anyhow::{Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use axum_server::tls_rustls::RustlsConfig;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use fuzzypeanut_sdk::{Client, ResourceReference};
+use ring::signature::Ed25519KeyPair;
+use rustls::{
+    RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    server::WebPkiClientVerifier,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::{
+    PgPool,
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
+};
+use std::{fs, net::SocketAddr, path::Path, sync::Arc};
+use uuid::Uuid;
+
+const PLUGIN: &str = "org.example.calendar";
+const ACTION: &str = "org.example.calendar.personal";
+const PATH: &str = "/api/v1/plugins/org.example.calendar/events";
+const BUNDLE: &str = "/run/fp/workload";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Config {
+    database_url: String,
+    authorization_origin: String,
+    workload_identity: String,
+    organization: String,
+    audit: audit::Config,
+}
+struct App {
+    db: PgPool,
+    organization: String,
+    authorization: Client,
+    principal: String,
+    readiness: Ed25519KeyPair,
+    subscriptions: subscriptions::Policy,
+}
+
+#[derive(Deserialize)]
+struct Claims {
+    sub: Uuid,
+    organization_id: String,
+    device_protocol: Option<String>,
+    #[serde(default)]
+    device_books: Vec<String>,
+    #[serde(skip)]
+    delegation: String,
+}
+
+struct Fault(StatusCode, &'static str, &'static str);
+const INVALID: Fault = Fault(
+    StatusCode::BAD_REQUEST,
+    "INVALID_REQUEST",
+    "Check the event or request details.",
+);
+const UNAUTHORIZED: Fault = Fault(
+    StatusCode::UNAUTHORIZED,
+    "AUTHENTICATION_REQUIRED",
+    "Sign in to access Calendar.",
+);
+const DENIED: Fault = Fault(
+    StatusCode::FORBIDDEN,
+    "ACCESS_DENIED",
+    "Calendar access was denied.",
+);
+const UNAVAILABLE: Fault = Fault(
+    StatusCode::SERVICE_UNAVAILABLE,
+    "CALENDAR_UNAVAILABLE",
+    "Calendar is temporarily unavailable.",
+);
+
+impl IntoResponse for Fault {
+    fn into_response(self) -> Response {
+        (
+            self.0,
+            Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()})),
+        )
+            .into_response()
+    }
+}
+impl From<sqlx::Error> for Fault {
+    fn from(_: sqlx::Error) -> Self {
+        UNAVAILABLE
+    }
+}
+
+async fn actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
+    authenticate(app,headers,false).await
+}
+
+async fn authenticate(app: &App, headers: &HeaderMap, device: bool) -> Result<Claims, Fault> {
+    let mut auth = headers.get_all(header::AUTHORIZATION).iter();
+    let token = auth
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .filter(|value| value.len() <= 4096)
+        .ok_or(UNAUTHORIZED)?;
+    if auth.next().is_some() || headers.contains_key(header::COOKIE) {
+        return Err(UNAUTHORIZED);
+    }
+    let (_, claims) = token
+        .split_once('.')
+        .and_then(|(first, tail)| tail.split_once('.').map(|(claims, _)| (first, claims)))
+        .ok_or(UNAUTHORIZED)?;
+    let bytes = URL_SAFE_NO_PAD.decode(claims).map_err(|_| UNAUTHORIZED)?;
+    let mut claims: Claims = serde_json::from_slice(&bytes).map_err(|_| UNAUTHORIZED)?;
+    if (device && (claims.device_protocol.as_deref() != Some("caldav") || !(1..=32).contains(&claims.device_books.len())))
+        || (!device && claims.device_protocol.is_some()) {
+        return Err(UNAUTHORIZED);
+    }
+    if claims.organization_id != app.organization {
+        return Err(DENIED);
+    }
+    let resource = ResourceReference {
+        organization_id: claims.organization_id.clone(),
+        owner: PLUGIN.into(),
+        resource_type: "platform.route".into(),
+        id: "personal".into(),
+        capability_version: "1.0.0".into(),
+    };
+    // The Authorization authority validates the signature and exact claims of this same proof.
+    match app
+        .authorization
+        .authorization(ACTION, &resource, token)
+        .await
+    {
+        Ok(true) => {
+            claims.delegation = token.to_owned();
+            Ok(claims)
+        },
+        Ok(false)
+        | Err(fuzzypeanut_sdk::Error::Api {
+            status: 401 | 403, ..
+        }) => Err(DENIED),
+        Err(_) => Err(UNAVAILABLE),
+    }
+}
+
+#[derive(Deserialize)]
+struct Challenge {
+    challenge: Uuid,
+}
+
+async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
+    sqlx::query("SELECT id FROM calendar_events LIMIT 0")
+        .execute(&app.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn readiness(
+    State(app): State<Arc<App>>,
+    Json(challenge): Json<Challenge>,
+) -> Result<Json<Value>, Fault> {
+    health(State(app.clone())).await?;
+    let now = chrono::Utc::now().timestamp();
+    let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let claims = URL_SAFE_NO_PAD.encode(
+        serde_json::to_vec(&json!({
+            "iss":app.principal,"sub":app.principal,"aud":"fp.identity","iat":now,"nbf":now,
+            "exp":now+5,"jti":challenge.challenge,"scope":"identity:workload-readiness"
+        }))
+        .map_err(|_| UNAVAILABLE)?,
+    );
+    let message = format!("{header}.{claims}");
+    let signature = URL_SAFE_NO_PAD.encode(app.readiness.sign(message.as_bytes()));
+    Ok(Json(json!({"proof":format!("{message}.{signature}")})))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        let path = std::env::var("FP_DATABASE_URL_FILE")?;
+        let options = fs::read_to_string(path)?
+            .trim()
+            .parse::<PgConnectOptions>()?
+            .ssl_mode(PgSslMode::VerifyFull);
+        let db = PgPoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+        sqlx::migrate!().run(&db).await?;
+        return Ok(());
+    }
+    let bundle = Path::new(BUNDLE);
+    let config: Config = serde_json::from_slice(&fs::read(bundle.join("application.json"))?)?;
+    let ca_path = bundle.join("gateway-ca.crt");
+    let options = config
+        .database_url
+        .parse::<PgConnectOptions>()?
+        .ssl_mode(PgSslMode::VerifyFull)
+        .ssl_root_cert(&ca_path);
+    let db = PgPoolOptions::new()
+        .max_connections(8)
+        .connect_with(options)
+        .await?;
+    let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
+        .map_err(|_| anyhow::anyhow!("invalid Authorization configuration"))?;
+    ensure!(
+        config.workload_identity.starts_with("fp.workload."),
+        "invalid workload identity"
+    );
+    let readiness_key =
+        Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
+            .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_path)? {
+        roots.add(cert?)?;
+    }
+    let client = WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+    let certs =
+        CertificateDer::pem_file_iter(bundle.join("tls.crt"))?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(bundle.join("tls.key"))?;
+    let tls = ServerConfig::builder()
+        .with_client_cert_verifier(client)
+        .with_single_cert(certs, key)?;
+    let audit = audit::Delivery::new(
+        config.audit,
+        config.organization.clone(),
+        &fs::read(&ca_path)?,
+    )?;
+    tokio::spawn(audit.run(db.clone()));
+    let state = Arc::new(App {
+        db,
+        organization: config.organization,
+        authorization,
+        principal: config.workload_identity,
+        readiness: readiness_key,
+        subscriptions: subscriptions::Policy::load()?,
+    });
+    tokio::spawn(subscriptions::run(state.clone()));
+    let app = Router::new()
+        .route(PATH, get(routes::list).post(routes::change))
+        .route(
+            "/api/v1/plugins/org.example.calendar/calendars",
+            get(calendars::list).post(calendars::create),
+        )
+        .route(
+            "/api/v1/plugins/org.example.calendar/shares",
+            get(sharing::list).post(sharing::change),
+        )
+        .route(
+            "/api/v1/plugins/org.example.calendar/shares/recipients",
+            axum::routing::post(sharing::search).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/plugins/org.example.calendar/availability",
+            get(routes::availability),
+        )
+        .route("/api/v1/plugins/org.example.calendar/invitations", get(invitations::list).post(invitations::reply))
+        .route("/api/v1/plugins/org.example.calendar/mail-scheduling", get(mail_scheduling::list).post(mail_scheduling::prepare))
+        .route("/api/v1/plugins/org.example.calendar/mail-replies", get(mail_scheduling::cursor).post(mail_scheduling::replies))
+        .route(
+            "/api/v1/plugins/org.example.calendar/preferences",
+            get(preferences::get).post(preferences::save),
+        )
+        .route("/api/v1/plugins/org.example.calendar/export", get(interchange::export))
+        .route("/api/v1/plugins/org.example.calendar/device-calendars", axum::routing::post(dav::device_calendars))
+        .route("/api/v1/plugins/org.example.calendar/dav/", axum::routing::any(dav::serve))
+        .route("/api/v1/plugins/org.example.calendar/dav/{*path}", axum::routing::any(dav::serve))
+        .route("/api/v1/plugins/org.example.calendar/subscriptions", get(subscriptions::list).post(subscriptions::change))
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .merge(Router::new()
+            .route("/api/v1/plugins/org.example.calendar/import/preview", axum::routing::post(interchange_import::preview))
+            .route("/api/v1/plugins/org.example.calendar/import", axum::routing::post(interchange_import::commit))
+            .layer(DefaultBodyLimit::max(512 * 1024)))
+        .route("/health", get(health))
+        .route("/.well-known/fp/readiness", axum::routing::post(readiness))
+        .with_state(state);
+    axum_server::bind_rustls(
+        SocketAddr::from(([0, 0, 0, 0], 8080)),
+        RustlsConfig::from_config(Arc::new(tls)),
+    )
+    .serve(app.into_make_service())
+    .await?;
+    Ok(())
+}

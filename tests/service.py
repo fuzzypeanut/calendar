@@ -1,0 +1,650 @@
+"""Exercise Calendar over mTLS with real Authorization and Audit in a disposable stack."""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import ssl
+import subprocess
+import sys
+from tempfile import NamedTemporaryFile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from uuid import uuid4
+from xml.etree import ElementTree
+
+ROOT = Path("/fixture")
+ORG = "calendar-test"
+ACTOR = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
+OTHER = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
+PLUGIN = "org.example.calendar"
+ACTION = PLUGIN + ".personal"
+PATH = f"https://client:8080/api/v1/plugins/{PLUGIN}/events"
+RANGE = "?start=2026-12-07T00:00:00Z&end=2026-12-14T00:00:00Z&startDate=2026-12-07&endDate=2026-12-14"
+DETAILS = dict(title="Private fixture", description="Confidential notes", location="Private location",
+               when=dict(kind="allDay", start="2026-12-08", end="2026-12-09"))
+
+
+def run(*args):
+    return subprocess.check_output(["openssl", *args], cwd=ROOT)
+
+
+def write(name, value):
+    (ROOT / name).write_text(value if isinstance(value, str) else json.dumps(value))
+
+
+def encoded(value):
+    return base64.urlsafe_b64encode(value).decode().rstrip("=")
+
+
+def prepare():
+    for service, slot in (("authorization", "first"), ("calendar", "second"), ("audit", "third")):
+        for role in ("migration", "runtime"):
+            password = (ROOT / f"{slot}-{role}").read_text().strip()
+            write(f"{service}-{role}", f"postgresql://fp_{service}_{role}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
+    for signer in ("identity-fixture", "calendar-audit-fixture"):
+        run("genpkey", "-algorithm", "ED25519", "-out", signer + ".pem")
+        run("pkey", "-in", signer + ".pem", "-pubout", "-out", signer + ".pub")
+    run("genpkey", "-algorithm", "ED25519", "-outform", "DER", "-out", "readiness.pk8")
+    workload = "fp.workload." + "0" * 64
+    run("pkey", "-inform", "DER", "-in", "readiness.pk8", "-pubout", "-out", "readiness.pub")
+    run("genpkey", "-algorithm", "ED25519", "-out", "sharing-identity.key")
+    (ROOT / "sharing-cursor.key").write_bytes(os.urandom(32))
+    write("identity-names.json", {ACTOR: "Calendar owner", OTHER: "Calendar recipient"})
+    write("authorization-trust", {"identity-fixture": {
+        "public_key_file": "/fixture/identity-fixture.pub", "scopes": ["authorization:check"]},
+        workload: {"public_key_file": "/fixture/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
+    write("audit-trust", {"calendar-audit-fixture": {
+        "public_key_file": "/fixture/calendar-audit-fixture.pub", "scopes": ["audit:write"]}})
+    write("ceiling", {"allow": [ACTION]})
+    for org in (ORG, "different-organization"):
+        resource = dict(organizationId=org, owner=PLUGIN, type="platform.route", id="personal",
+                        capabilityVersion="1.0.0")
+        write(f"policy-{org}", dict(organization={"allow": [ACTION]}, groups={},
+              members={who: {"scopes": {"allow": [ACTION]}} for who in (ACTOR, OTHER)},
+              entitlements=[dict(actorId=who, action=ACTION, effect="allow", resource=resource)
+                            for who in (ACTOR, OTHER)]))
+    resource = dict(organizationId=ORG, owner=PLUGIN, type="platform.route", id="personal",
+                    capabilityVersion="1.0.0")
+    write("group-admission.json", [dict(organizationId=ORG, action=ACTION, resource=resource,
+                                      groupIds=["calendar-team"])])
+    policy = json.loads((ROOT / f"policy-{ORG}").read_text())
+    write("sharing-admission.json", [dict(issuer=workload, route=resource, action=ACTION,
+                                          resourceType="calendar", groupIds=["calendar-team"])])
+    policy["sharing_directory"] = {"visibleAccounts": [ACTOR, OTHER],
+                                    "visibleGroups": {"calendar-team": "Calendar team"}}
+    policy["groups"]["calendar-team"] = {}
+    policy["members"][OTHER]["groupIds"] = ["calendar-team"]
+    write(f"policy-{ORG}", policy)
+    policy["members"][OTHER]["groupIds"] = []
+    write("policy-withdrawn", policy)
+    write("gateway-ca.crt", (ROOT / "ca.crt").read_text())
+    write("application.json", dict(databaseUrl=(ROOT / "calendar-runtime").read_text(),
+          authorizationOrigin="https://fp-client:8443", workloadIdentity="fp.workload." + "0" * 64,
+          organization=ORG, audit=dict(origin="https://fp-client:9443", issuer="calendar-audit-fixture",
+              key=encoded(run("pkey", "-in", "calendar-audit-fixture.pem", "-outform", "DER")))))
+
+
+def proof(org, actor, **device_claims):
+    now = int(time.time())
+    header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
+    payload = encoded(json.dumps(dict(iss="identity-fixture", aud="fp.authorization", sub=actor,
+        scope="authorization:check", iat=now, nbf=now, exp=now + 5, jti=str(uuid4()),
+        organization_id=org, action=ACTION, resource_owner=PLUGIN, resource_type="platform.route",
+        resource_id="personal", capability_version="1.0.0", **device_claims)).encode())
+    message = f"{header}.{payload}"
+    with NamedTemporaryFile(dir=ROOT) as body:
+        body.write(message.encode())
+        body.flush()
+        signed = run("pkeyutl", "-sign", "-rawin", "-inkey", "identity-fixture.pem", "-in", body.name)
+    return message + "." + encoded(signed)
+
+
+def request(change=None, *, revision=None, key=None, org=ORG, actor=ACTOR, expected=200, path=None, query=None):
+    tls = ssl.create_default_context(cafile=ROOT / "ca.crt")
+    tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
+    headers = {"Content-Type": "application/json"}
+    if actor:
+        headers["Authorization"] = "Bearer " + proof(org, actor)
+    if change:
+        headers["Idempotency-Key"] = key or str(uuid4())
+    if revision is not None:
+        headers["If-Match"] = f'"{revision}"'
+    target = PATH if path is None else PATH.rsplit("/", 1)[0] + "/" + path
+    target += (RANGE if change is None and path is None else "") if query is None else query
+    try:
+        response = urlopen(Request(target, headers=headers, data=json.dumps(change).encode() if change else None),
+                           context=tls, timeout=5)
+    except HTTPError as error:
+        response = error
+    with response:
+        assert response.status == expected, (response.status, expected, response.read())
+        if response.headers.get_content_type() == "text/calendar":
+            return response.read().decode()
+        return None if response.status == 204 else json.load(response)
+
+
+def ready():
+    for _ in range(40):
+        try:
+            return request()
+        except URLError:
+            time.sleep(.5)
+    raise RuntimeError("Calendar did not become ready")
+
+
+def changes():
+    assert ready() == []
+    request(actor=None, expected=401)
+    request(org="different-organization", expected=403)
+    preferences = dict(start=540, end=1020, showTime=False)
+    assert request(path="preferences") is None
+    request(path="preferences", actor=None, expected=401)
+    request(path="preferences", org="different-organization", expected=403)
+    request({**preferences, "end": 1440}, path="preferences", expected=400)
+    request({**preferences, "start": 1020}, path="preferences", expected=400)
+    assert request(preferences, path="preferences") == preferences
+    assert request(path="preferences", actor=OTHER) is None
+    assert request({**preferences, "start": 600, "initialize": True}, path="preferences") == preferences
+    assert request(path="preferences") == preferences
+    key = str(uuid4())
+    create = dict(operation="create", details=DETAILS)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: request(create, key=key), range(4)))
+    created = results[0]
+    assert all(result == created for result in results)
+    request(dict(operation="create", details={**DETAILS, "title": "Different intent"}), key=key, expected=409)
+    assert request(actor=OTHER) == []
+    update = dict(operation="update", id=created["id"], revision=1, details={**DETAILS, "title": "Changed"})
+    request(update, expected=428)
+    request(update, revision=1, actor=OTHER, expected=412)
+    assert request(update, revision=1)["revision"] == 2
+    request(update, revision=1, expected=412)
+    write("event-id", created["id"])
+    print("PASS live mTLS and Authorization, organization and actor isolation, concurrent retries and revision checks")
+
+
+def after_restart():
+    rows = ready()
+    assert len(rows) == 1 and rows[0]["id"] == (ROOT / "event-id").read_text()
+    assert rows[0]["revision"] == 2 and rows[0]["details"]["title"] == "Changed"
+    assert request(path="preferences") == dict(start=540, end=1020, showTime=False)
+    print("PASS persisted event, revision and personal scheduling preferences after Calendar restart")
+
+
+
+def legacy_event():
+    query = "?start=2026-01-01T00:00:00Z&end=2026-01-08T00:00:00Z&startDate=2026-01-01&endDate=2026-01-08"
+    row, = request(query=query)
+    assert row["id"] == "00000000-0000-0000-0000-000000000001"
+    assert row["details"]["title"] == "Increment 1 fixture"
+    assert "calendarId" not in row["details"] and row["details"]["availability"] == "busy"
+    print("PASS existing Increment 1 data retained with personal calendar and busy defaults")
+
+
+def increment_two():
+    name = "Fixture calendar"
+    calendar_id = str(uuid4())
+    calendar = dict(id=calendar_id, name=name, color="#23716c")
+    request(calendar, path="calendars", key=calendar_id)
+    assert request(calendar, path="calendars", key=calendar_id) == calendar
+    assert request(path="calendars", actor=OTHER) == []
+    details = {**DETAILS, "title": "Lunch with Frank", "calendarId": calendar_id}
+    request(dict(operation="create", details=details), actor=OTHER, expected=403)
+    event = request(dict(operation="create", details=details))
+    scope = "?calendarId=" + calendar_id
+
+    def share(level, expected_revision, *, actor=ACTOR, expected=200, key=None):
+        return request(dict(revision=expected_revision, grant=dict(calendarId=calendar_id,
+                            granteeId=OTHER, access=level)),
+                       path="shares", key=key, revision=expected_revision, actor=actor, expected=expected)
+
+    assert request(path="shares", query=scope)["grants"] == []
+    grant_id = str(uuid4())
+    share("availability", 0, key=grant_id)
+    share("availability", 0, key=grant_id)
+    share("limited", 0, expected=412)
+    busy = request(actor=OTHER)[0]
+    assert busy["details"]["title"] == "Busy" and not busy["editable"]
+    assert "Lunch with Frank" not in json.dumps(busy) and details["description"] not in json.dumps(busy)
+    assert request(actor=OTHER, query=RANGE + "&q=Frank") == []
+    assert request(actor=OTHER, path="availability", query=RANGE) == [
+        {"kind": "allDay", "start": "2026-12-08", "end": "2026-12-09"}]
+    assert request(path="calendars", actor=OTHER)[0]["access"] == "availability"
+    request(path="shares", query=scope, actor=OTHER, expected=403)
+    share("limited", 1)
+    request(path="export", query="?calendarId=" + calendar_id, actor=OTHER, expected=403)
+    limited = request(actor=OTHER, query=RANGE + "&q=Frank")[0]
+    assert limited["details"]["title"] == "Lunch with Frank" and limited["details"]["description"] == ""
+    share("full", 2)
+    assert request(actor=OTHER)[0]["details"]["description"] == details["description"]
+    shared_export = request(path="export", query="?calendarId=" + calendar_id, actor=OTHER)
+    assert "SUMMARY:Lunch with Frank" in shared_export and "ATTENDEE" not in shared_export
+    share("editor", 3)
+    editable = request(actor=OTHER)[0]
+    assert editable["editable"]
+    update = dict(operation="update", id=event["id"], revision=1, details={**details, "status": "tentative"})
+    assert request(update, actor=OTHER, revision=1)["revision"] == 2
+    private = dict(operation="update", id=event["id"], revision=2, details={
+        **details, "availability": "free", "visibility": {"kind": "private"}})
+    request(private, revision=2)
+    assert request(actor=OTHER) == []
+    assert "Lunch with Frank" not in request(path="export", query=scope, actor=OTHER)
+    request(dict(operation="delete", id=event["id"], revision=3), actor=OTHER, revision=3, expected=412)
+    assert request(actor=OTHER, path="availability", query=RANGE) == []
+    custom = dict(operation="update", id=event["id"], revision=3, details={
+        **details, "visibility": {"kind": "custom", "actors": [OTHER]}})
+    request(custom, revision=3)
+    assert request(actor=OTHER)[0]["details"]["title"] == "Lunch with Frank"
+    share("manager", 4)
+    assert request(path="shares", query=scope, actor=OTHER)["grants"][0]["access"] == "manager"
+    share(None, 5)
+    assert request(actor=OTHER) == []
+    request(path="export", query=scope, actor=OTHER, expected=403)
+    request(path="shares", query=scope, actor=OTHER, expected=403)
+    request(dict(operation="delete", id=event["id"], revision=4), revision=4)
+    print("PASS individual availability, limited, full, editor and manager grants, private/custom visibility, search redaction, free/busy and immediate withdrawal")
+
+    recurrence = {**DETAILS, "calendarId": calendar_id, "title": "Every other day fixture",
+                  "repeat": {"frequency": "daily", "interval": 2, "end": {"kind": "count", "count": 3}}}
+    series = request(dict(operation="create", details=recurrence))
+    ics = request(path="export", query="?calendarId=" + calendar_id)
+    assert "BEGIN:VCALENDAR\r\n" in ics and "END:VCALENDAR\r\n" in ics
+    assert "UID:" + series["id"] + "@calendar.fuzzypeanut" in ics
+    assert "RRULE:FREQ=DAILY;INTERVAL=2" in ics
+    assert "DTSTART;VALUE=DATE:20261208" in ics
+    assert series["id"] not in request(path="export", actor=OTHER)
+    request(path="export", actor=None, expected=401)
+    request(path="export", org="different-organization", expected=403)
+    assert [row["occurrence"] for row in request(query=RANGE + "&q=Every+other")] == [
+        "2026-12-08", "2026-12-10", "2026-12-12"]
+    request(dict(operation="update", id=series["id"], revision=1, scope="occurrence", occurrence="2026-12-10",
+                 details={**details, "title": "Moved occurrence", "when": {
+                     "kind": "allDay", "start": "2026-12-11", "end": "2026-12-12"}}), revision=1)
+    moved = request(query=RANGE + "&q=Moved+occurrence")[0]
+    assert moved["occurrence"] == "2026-12-10" and moved["details"]["when"]["start"] == "2026-12-11"
+    request(dict(operation="update", id=series["id"], revision=2, scope="following", occurrence="2026-12-12",
+                 details={**recurrence, "title": "Following fixture", "when": {
+                     "kind": "allDay", "start": "2026-12-12", "end": "2026-12-13"}}), revision=2)
+    following = request(query=RANGE + "&q=Following+fixture")[0]
+    assert following["id"] != series["id"] and following["details"]["repeat"]["end"]["count"] == 1
+    assert request(query=RANGE + "&q=Moved+occurrence")[0]["occurrence"] == "2026-12-10"
+    request(dict(operation="delete", id=series["id"], revision=3, scope="occurrence", occurrence="2026-12-08"),
+            revision=3)
+    assert not request(query=RANGE + "&q=Every+other")
+    assert request(query=RANGE + "&q=Moved+occurrence")
+    changed_ics = request(path="export", query="?calendarId=" + calendar_id)
+    assert "EXDATE;VALUE=DATE:20261208" in changed_ics
+    assert "RECURRENCE-ID;VALUE=DATE:20261210" in changed_ics
+    assert "SUMMARY:Moved occurrence" in changed_ics
+    request(dict(operation="delete", id=following["id"], revision=1, scope="following", occurrence="2026-12-12"),
+            revision=1)
+    assert not request(query=RANGE + "&q=Following+fixture")
+    request(dict(operation="delete", id=series["id"], revision=4), revision=4)
+    request(dict(operation="delete", id=following["id"], revision=2), revision=2)
+    assert not request(query=RANGE + "&q=Moved+occurrence")
+    print("PASS recurrence expansion, stable exception identity, following split and all three deletion scopes")
+
+
+    for zone, first, last, valid_dates in [
+        ("America/New_York", "2026-03-07", "2026-03-11", ["2026-03-07", "2026-03-09"]),
+        ("Europe/Berlin", "2026-03-28", "2026-04-01", ["2026-03-28", "2026-03-30"]),
+    ]:
+        timed = {**DETAILS, "title": "DST repeat fixture", "when": {"kind": "timed",
+            "start": first + "T02:30:00", "end": first + "T03:30:00", "timezone": zone},
+            "repeat": {"frequency": "daily", "interval": 1, "end": {"kind": "count", "count": 2}}}
+        event = request(dict(operation="create", details=timed))
+        query = f"?start={first}T00:00:00Z&end={last}T23:00:00Z&startDate={first}&endDate={last}&q=DST+repeat"
+        occurrences = request(query=query)
+        assert [row["occurrence"] for row in occurrences] == valid_dates
+        assert all(row["details"]["when"]["start"][11:] == "02:30:00" for row in occurrences)
+        assert occurrences[0]["start"][11:16] != occurrences[1]["start"][11:16]
+        request(dict(operation="delete", id=event["id"], revision=1), revision=1)
+    print("PASS recurrence preserves local time and skips spring gaps without consuming count in New York and Berlin")
+
+
+def interchange():
+    uid = "import-round-trip@example.test"
+    packet = "\r\n".join([
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Calendar fixture//EN",
+        "BEGIN:VEVENT", "UID:" + uid, "DTSTAMP:20261207T120000Z",
+        "SUMMARY:Weekend plans", "DTSTART;VALUE=DATE:20261208", "DTEND;VALUE=DATE:20261209",
+        "RRULE:FREQ=DAILY;INTERVAL=2;COUNT=3", "EXDATE;VALUE=DATE:20261208",
+        "ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:friend@example.test", "END:VEVENT",
+        "BEGIN:VEVENT", "UID:" + uid, "DTSTAMP:20261207T120000Z", "SUMMARY:Moved plans",
+        "RECURRENCE-ID;VALUE=DATE:20261210", "DTSTART;VALUE=DATE:20261211", "DTEND;VALUE=DATE:20261212",
+        "END:VEVENT", "END:VCALENDAR", ""
+    ])
+    preview = dict(ics=packet)
+    assert uid not in request(path="export")
+    item, = request(preview,path="import/preview")["items"]
+    assert item["uid"] == uid and item["exceptions"] == 2 and item["existing"] is None
+    assert uid not in request(path="export")
+    request(dict(ics="Not a calendar"),path="import/preview",expected=400)
+    request(dict(ics="x"*(241*1024)),path="import/preview",expected=400)
+    request(preview,path="import/preview",org="different-organization",expected=403)
+    payload = dict(ics=packet,decisions={uid:{"action":"create"}})
+    key = str(uuid4())
+    assert request(payload,path="import",key=key)=={"applied":1}
+    assert request(payload,path="import",key=key)=={"applied":1}
+    request(payload,path="import",expected=412)
+    item, = request(preview,path="import/preview")["items"]
+    assert item["existing"] == {"revision":1,"title":"Weekend plans"}
+    ics = request(path="export")
+    assert "UID:" + uid in ics
+    assert "EXDATE;VALUE=DATE:20261208" in ics and "RECURRENCE-ID;VALUE=DATE:20261210" in ics
+    assert "ATTENDEE;ROLE=OPT-PARTICIPANT:mailto:friend@example.test" in ics
+    assert "SUMMARY:Moved plans" in ics and uid not in request(path="export",actor=OTHER)
+    assert request({**payload,"decisions":{uid:{"action":"skip"}}},path="import")=={"applied":0}
+    updated = {**payload,"ics":packet.replace("Weekend plans","Updated plans"),
+               "decisions":{uid:{"action":"replace","revision":1}}}
+    assert request(updated,path="import")=={"applied":1}
+    request(updated,path="import",expected=412)
+    assert "SUMMARY:Updated plans" in request(path="export")
+    tz_uid = "with-timezone@example.test"
+    zoned = "\r\n".join([
+        "BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Calendar fixture//EN","BEGIN:VTIMEZONE",
+        "TZID:America/New_York","BEGIN:STANDARD","DTSTART:20261101T020000","TZOFFSETFROM:-0400",
+        "TZOFFSETTO:-0500","RRULE:FREQ=YEARLY;BYMONTH=11;BYDAY=1SU","END:STANDARD",
+        "BEGIN:DAYLIGHT","DTSTART:20260308T020000","TZOFFSETFROM:-0500","TZOFFSETTO:-0400",
+        "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU","END:DAYLIGHT","END:VTIMEZONE",
+        "BEGIN:VEVENT","UID:"+tz_uid,"DTSTAMP:20261207T120000Z","SUMMARY:Zoned fixture",
+        "DTSTART;TZID=America/New_York:20261208T090000","DTEND;TZID=America/New_York:20261208T100000",
+        "RRULE:FREQ=WEEKLY;COUNT=2","END:VEVENT","END:VCALENDAR",""
+    ])
+    assert request(dict(ics=zoned,decisions={tz_uid:{"action":"create"}}),path="import")=={"applied":1}
+    downloaded = request(path="export")
+    assert "BEGIN:VTIMEZONE\r\nTZID:America/New_York" in downloaded
+    assert "RRULE:FREQ=YEARLY;BYMONTH=3;BYDAY=2SU" in downloaded
+    assert "DTSTART;TZID=America/New_York:20261208T090000" in downloaded
+    print("PASS ICS preview has no writes, stable UID and recurrence exception round trip, scoped privacy, conflicts and idempotency")
+
+
+def subscription_setup(address):
+    write("subscription-policy.json", {"destinations":[dict(origin="https://fp-client:10443", address=address,
+        ca=(ROOT / "ca.crt").read_text())]})
+    write("subscription.ics", "\r\n".join([
+        "BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Subscription test//EN","BEGIN:VEVENT",
+        "UID:test-subscription@example.test","DTSTAMP:20261208T120000Z","SUMMARY:Read-only subscription fixture",
+        "DTSTART;VALUE=DATE:20261208","DTEND;VALUE=DATE:20261209","END:VEVENT","END:VCALENDAR",""
+    ]))
+
+
+def subscriptions():
+    assert request(path="subscriptions")["enabled"]
+    sub = dict(operation="add",id=str(uuid4()),name="Private feed fixture",url="https://fp-client:10443/calendar.ics",minutes=15)
+    request({**sub,"url":"https://unapproved.test/calendar.ics"},path="subscriptions",expected=403)
+    request({**sub,"url":"https://user@fp-client:10443/calendar.ics"},path="subscriptions",expected=403)
+    request(sub,path="subscriptions")
+    query = RANGE + "&calendarId=" + sub["id"]
+    for _ in range(20):
+        events = request(query=query)
+        if events:
+            break
+        time.sleep(1)
+    event, = events
+    assert event["details"]["title"]=="Read-only subscription fixture" and not event["editable"]
+    assert request(path="subscriptions",actor=OTHER)["items"]==[]
+    request(query=query,actor=OTHER,expected=403)
+    request(dict(operation="delete",id=event["id"],revision=event["revision"]),revision=event["revision"],expected=403)
+    request(dict(operation="create",details={**DETAILS,"calendarId":sub["id"]}),expected=403)
+    request(dict(operation="interval",id=sub["id"],minutes=30),path="subscriptions")
+    assert request(path="subscriptions")["items"][0]["minutes"]==30
+    redirect = dict(sub,id=str(uuid4()),name="Redirect fixture",url="https://fp-client:10443/redirect")
+    request(redirect,path="subscriptions")
+    for _ in range(20):
+        failures=[item["lastError"] for item in request(path="subscriptions")["items"] if item["id"]==redirect["id"]]
+        if failures==["downloadFailed"]:
+            break
+        time.sleep(1)
+    assert failures==["downloadFailed"]
+    for id in (sub["id"],redirect["id"]):
+        request(dict(operation="remove",id=id),path="subscriptions")
+    assert request(path="subscriptions")["items"]==[]
+    print("PASS projected HTTPS subscriptions, destination denial, no external redirect, read-only events and refresh interval")
+
+
+def caldav():
+    device = dict(device_protocol="caldav",device_books=["personal"])
+    event = request(dict(operation="create",details=DETAILS))
+    path = "calendars/personal/" + event["id"] + ".ics"
+    prefix = PATH.rsplit("/",1)[0]
+    tls = ssl.create_default_context(cafile=ROOT / "ca.crt")
+    tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
+
+    def call(tail="", *, method="PROPFIND", claims=device, expected=207, body=None, headers=None, org=ORG):
+        url = prefix + "/dav/" + tail
+        req = Request(url, data=body, method=method, headers={"Depth":"1","Authorization":"Bearer " + proof(org, ACTOR, **claims),**(headers or {})})
+        try:
+            response = urlopen(req, context=tls, timeout=10)
+        except HTTPError as error:
+            response = error
+        with response:
+            assert response.status==expected,(response.status,expected,response.read())
+            content = response.read().decode()
+            if expected == 207:
+                assert ElementTree.fromstring(content).tag == "{DAV:}multistatus"
+            return content, response.headers
+
+    discovery, _ = call()
+    assert "/dav/caldav/principal/" in discovery
+    home, _ = call("calendars/")
+    assert "/dav/caldav/calendars/personal/" in home
+    ics, headers = call(path, method="GET",expected=200)
+    assert event["id"] in ics
+    call(path, method="GET",expected=304,headers={"If-None-Match":headers["ETag"]})
+    call(path, method="GET",expected=404,claims=dict(device_protocol="caldav",device_books=[str(uuid4())]))
+    call(path, method="GET",expected=401,claims={})
+    call(path, method="GET",expected=403,org="different-organization")
+    call(path, method="GET",expected=401,claims=dict(device_protocol="carddav",device_books=["personal"]))
+    body = ('<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+            '<D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>/dav/caldav/' + path + '</D:href></C:calendar-multiget>').encode()
+    content, _ = call("calendars/personal/",method="REPORT",body=body)
+    assert "BEGIN:VCALENDAR" in content and event["id"] in content
+    resource = "calendars/personal/client-created.ics"
+    payload = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+               "UID:caldav-write@example.test\r\nDTSTAMP:20261207T120000Z\r\n"
+               "SUMMARY:DAV creation\r\nDTSTART;VALUE=DATE:20261208\r\nDTEND;VALUE=DATE:20261209\r\n"
+               "END:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+    create_headers = {"If-None-Match":"*"}
+    call(resource,method="PUT",body=payload,expected=428)
+    call(resource,method="PUT",body=payload,expected=201,headers=create_headers)
+    call(resource,method="PUT",body=payload,expected=412,headers=create_headers)
+    call("calendars/personal/duplicate.ics",method="PUT",body=payload,expected=409,headers=create_headers)
+    ics, headers = call(resource,method="GET",expected=200)
+    assert "SUMMARY:DAV creation" in ics and "UID:caldav-write@example.test" in ics
+    original = headers["ETag"]
+    matching = {"If-Match":original}
+    call(resource,method="PUT",body=payload.replace(b"DAV creation",b"DAV update").replace(b"caldav-write",b"other-uid"),
+         expected=412,headers=matching)
+    updated = payload.replace(b"DAV creation",b"DAV update")
+    # Simultaneous writes may share the original precondition; exactly one may commit.
+    def contender(attempt):
+        call(resource,method="PUT",body=updated,expected=attempt,headers=matching)
+    def compete(_):
+        try:
+            contender(204)
+            return 204
+        except AssertionError as error:
+            assert error.args[0][0] == 412, error
+            return 412
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        assert sorted(workers.map(compete,range(2)))==[204,412]
+    new_ics, headers = call(resource,method="GET",expected=200)
+    assert "SUMMARY:DAV update" in new_ics and headers["ETag"] != original
+    call(resource,method="DELETE",headers=matching,expected=412)
+    native, = request(query=RANGE+"&q=DAV+update")
+    request(dict(operation="update",id=native["id"],revision=native["revision"],
+        details={**native["details"],"title":"Native edit after DAV write"}),revision=native["revision"])
+    call(resource,method="DELETE",headers={"If-Match":headers["ETag"]},expected=412)
+    new_ics, headers = call(resource,method="GET",expected=200)
+    assert "SUMMARY:Native edit after DAV write" in new_ics
+    call(resource,method="DELETE",headers={"If-Match":headers["ETag"]},expected=204)
+    call(resource,method="GET",expected=404)
+    print("PASS CalDAV create, conditional update and delete, duplicate UID denial, concurrent writes and stale native-edit ETags")
+    print("PASS direct scoped CalDAV discovery, multiget, stable ETags, credential-purpose and tenant rejection")
+
+
+def group_sharing():
+    calendar = dict(id=str(uuid4()), name="Group fixture", color="#23716c")
+    request(calendar, path="calendars", key=calendar["id"])
+    recipients = request(dict(calendarId=calendar["id"], query="Calendar"), path="shares/recipients")["items"]
+    assert {(item["id"], item["displayName"]) for item in recipients} == {
+        (OTHER, "Calendar recipient"), ("calendar-team", "Calendar team")}
+    request(dict(calendarId=calendar["id"], query="Calendar"), path="shares/recipients", actor=OTHER, expected=403)
+    detail = {**DETAILS, "calendarId": calendar["id"], "title": "Group-only lunch"}
+    event = request(dict(operation="create", details=detail))
+    assert request(actor=OTHER, query=RANGE + "&q=Group-only") == []
+    payload = dict(revision=0, grant=dict(calendarId=calendar["id"], groupId="calendar-team", access="limited"))
+    request(payload, path="shares", revision=0)
+    assert request(actor=OTHER, query=RANGE + "&q=Group-only")[0]["details"]["description"] == ""
+    assert request(path="calendars", actor=OTHER)[0]["access"] == "limited"
+    assert request(path="shares", query="?calendarId=" + calendar["id"])["grants"][0]["groupId"] == "calendar-team"
+    request(dict(revision=1, grant={**payload["grant"], "groupId":"unapproved"}), path="shares", revision=1, expected=403)
+    write("group-event", event["id"])
+    print("PASS approved group grants and privacy projection with live Authorization")
+
+
+def group_withdrawn():
+    assert request(actor=OTHER, query=RANGE + "&q=Group-only") == []
+    assert not request(path="calendars", actor=OTHER)
+    event = (ROOT / "group-event").read_text()
+    request(dict(operation="delete", id=event, revision=1), revision=1)
+    print("PASS Organization membership withdrawal removes Calendar access on the next check")
+
+
+def measure(expected_count=301):
+    baseline = request()
+    assert len(baseline) == expected_count, len(baseline)
+    deadline = time.monotonic() + 30
+
+    def client():
+        samples = []
+        while time.monotonic() < deadline:
+            started = time.perf_counter()
+            rows = request()
+            samples.append((time.perf_counter() - started) * 1000)
+            assert rows == baseline
+        return samples
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        times = sorted(elapsed for results in pool.map(lambda _: client(), range(8)) for elapsed in results)
+    percentiles = [round(times[int((len(times) - 1) * pct)], 1) for pct in (.50, .95, .99)]
+    print(f"MEASURE Calendar HTTPS, 8 clients, 30 seconds, {len(times)} requests, "
+          f"{expected_count} matching events, p50/p95/p99 {percentiles} ms, max {times[-1]:.1f} ms, zero mismatched responses")
+
+
+def collaboration_create():
+    calendar = dict(id=str(uuid4()), name="Collaboration fixture", color="#23716c")
+    request(calendar, path="calendars", key=calendar["id"])
+    request(dict(revision=0, grant=dict(calendarId=calendar["id"], granteeId=OTHER, access="editor")),
+            path="shares", revision=0)
+    details = {**DETAILS, "calendarId": calendar["id"], "visibility": {"kind":"private"},
+               "attendees":[{"email":"recipient@example.test","accountId":OTHER,"role":"required"},
+                            {"email":"external@example.test","role":"optional"}],
+               "reminders":[5,30]}
+    event = request(dict(operation="create", details=details))
+    expected = request(path="invitations", actor=OTHER)
+    assert len(expected) == 1 and expected[0]["title"] == "Private event"
+    assert expected[0]["role"] == "required" and expected[0]["response"] == "awaitingResponse"
+    assert "Confidential" not in json.dumps(expected) and "example.test" not in json.dumps(expected)
+    shared = request(actor=OTHER, query=RANGE+"&calendarId="+calendar["id"])
+    assert len(shared) == 1 and shared[0]["details"]["title"] == "Busy"
+    assert "attendees" not in shared[0]["details"] and "reminders" not in shared[0]["details"]
+    assert request(path="availability", actor=OTHER, query=RANGE+"&calendarId="+calendar["id"]) == [
+        {"kind":"allDay","start":"2026-12-08","end":"2026-12-09"}]
+    request(path="availability", actor=OTHER, query=RANGE+"&calendarId="+str(uuid4()), expected=403)
+    response = dict(eventId=event["id"], eventRevision=1, response="accepted")
+    request(response, path="invitations", expected=403)
+    request(response, path="invitations", actor=OTHER, org="different-organization", expected=403)
+    key = str(uuid4())
+    for _ in range(2):
+        assert request(response, path="invitations", actor=OTHER, key=key) == {"response":"accepted"}
+    request({**response,"response":"tentative"}, path="invitations", actor=OTHER, key=key, expected=409)
+    write("collaboration-event", {"event":event,"details":details})
+
+
+def collaboration_after_restart():
+    saved = json.loads((ROOT/"collaboration-event").read_text())
+    event, details = saved["event"], saved["details"]
+    roster = request(path="invitations", query="?eventId="+event["id"])
+    assert roster == {"responses":{OTHER:"accepted"},"emailDelivery":"unavailable"}
+    owned = request(query=RANGE+"&calendarId="+details["calendarId"])[0]
+    assert owned["details"]["reminders"] == [5,30] and owned["details"]["attendees"] == details["attendees"]
+    request(dict(operation="update", id=event["id"], revision=1, details=details), revision=1)
+    assert request(path="invitations", actor=OTHER)[0]["response"] == "awaitingResponse"
+    for response in ("tentative","declined"):
+        request(dict(eventId=event["id"], eventRevision=2, response=response), path="invitations", actor=OTHER)
+        assert request(path="invitations", actor=OTHER)[0]["response"] == response
+    request(dict(operation="delete", id=event["id"], revision=2), revision=2)
+    assert request(path="invitations", actor=OTHER) == []
+    series_details = {**details, "repeat":{"frequency":"daily","interval":1,"end":{"kind":"count","count":2}}}
+    series = request(dict(operation="create", details=series_details))
+    variant = {**details, "attendees":[]}
+    request(dict(operation="update", id=series["id"], revision=1, scope="occurrence", occurrence="2026-12-08",
+                 details=variant), revision=1, expected=400)
+    request(dict(operation="delete", id=series["id"], revision=1), revision=1)
+    print("PASS attendee and reminder persistence, recipient-only RSVP and replay, private redaction, revision reset and cancellation")
+
+
+def mail_scheduling():
+    details = {**DETAILS, "visibility":{"kind":"private"},
+               "attendees":[{"email":"bob@example.test","role":"required"},{"email":"carol@example.test","role":"optional"}]}
+    event = request(dict(operation="create", details=details))
+    account = str(uuid4())
+    setup = dict(eventId=event["id"],revision=1,accountId=account,address="owner@example.test",method="REQUEST")
+    first = request(setup,path="mail-scheduling")["operations"]
+    assert request(setup,path="mail-scheduling")["operations"] == first
+    assert len(first)==2
+    for envelope in first:
+        assert len(envelope["recipients"])==1
+        assert "SUMMARY:Private event" in envelope["calendar"]
+        assert DETAILS["description"] not in envelope["calendar"]
+        assert envelope["calendar"].count("ATTENDEE;")==1
+        assert all(email not in envelope["calendar"] for email in {"bob@example.test","carol@example.test"}-set(envelope["recipients"]))
+    request(setup,path="mail-scheduling",actor=OTHER,expected=403)
+    assert request(path="mail-replies")=={"after":"0"}
+    now=datetime.now(timezone.utc)
+    reply=dict(cursor="1",accountId=account,organizer=setup["address"],uid=event["id"]+"@calendar.fuzzypeanut",
+        recurrenceId=None,sequence=1,dtstamp=now.strftime("%Y%m%dT%H%M%SZ"),attendee="bob@example.test",
+        partstat="ACCEPTED",receivedAt=now.isoformat(),assurance="unverified-email")
+    assert request(dict(after="0",next="1",items=[reply]),path="mail-replies")["applied"]==1
+    assert request(dict(after="0",next="1",items=[reply]),path="mail-replies")["applied"]==0
+    invalid=[
+        {**reply,"cursor":"2","dtstamp":(now-timedelta(days=1)).strftime("%Y%m%dT%H%M%SZ"),"partstat":"DECLINED"},
+        {**reply,"cursor":"3","accountId":str(uuid4()),"attendee":"carol@example.test"},
+        {**reply,"cursor":"4","sequence":2,"attendee":"carol@example.test"},
+        {**reply,"cursor":"5","recurrenceId":{"value":"20261208","tzid":None},"attendee":"carol@example.test"},
+    ]
+    assert request(dict(after="1",next="5",items=invalid),path="mail-replies")["applied"]==0
+    assert request(path="mail-replies")=={"after":"5"}
+    roster=request(path="mail-scheduling",query="?eventId="+event["id"])
+    assert roster["responses"]==[dict(attendee="bob@example.test",response="accepted",occurrence="",provenance="unverified-email")]
+    assert request(query=RANGE+"&q=Private+fixture")[-1]["details"]["description"]==DETAILS["description"]
+    request(dict(operation="update",id=event["id"],revision=1,details=details),revision=1)
+    updated=request({**setup,"revision":2},path="mail-scheduling")["operations"]
+    assert {row["operationId"] for row in updated}.isdisjoint(row["operationId"] for row in first)
+    cancelled=request({**setup,"revision":2,"method":"CANCEL"},path="mail-scheduling")["operations"]
+    assert all(row["method"]=="CANCEL" and "STATUS:CANCELLED" in row["calendar"]
+               and "SUMMARY:Cancelled event" in row["calendar"] and "SEQUENCE:3" in row["calendar"]
+               and "DTSTART" not in row["calendar"] for row in cancelled)
+    repeating={**details,"repeat":{"frequency":"daily","interval":1,"end":{"kind":"count","count":2}}}
+    series=request(dict(operation="create",details=repeating))
+    request(dict(operation="delete",id=series["id"],revision=1,scope="occurrence",occurrence="2026-12-09"),revision=1)
+    dispatched=request({**setup,"eventId":series["id"],"revision":2},path="mail-scheduling")["operations"]
+    assert all("EXDATE;VALUE=DATE:20261209" in row["calendar"] for row in dispatched)
+    now=datetime.now(timezone.utc)
+    occurrence={**reply,"uid":series["id"]+"@calendar.fuzzypeanut","sequence":2,
+                "dtstamp":now.strftime("%Y%m%dT%H%M%SZ"),"receivedAt":now.isoformat(),
+                "cursor":"6","recurrenceId":{"value":"20261208","tzid":None}}
+    removed={**occurrence,"cursor":"7","recurrenceId":{"value":"20261209","tzid":None}}
+    assert request(dict(after="5",next="7",items=[occurrence,removed]),path="mail-replies")["applied"]==1
+    assert request(path="mail-scheduling",query="?eventId="+series["id"])["responses"]==[
+        dict(attendee="bob@example.test",response="accepted",occurrence="2026-12-08",provenance="unverified-email")]
+    print("PASS Mail operation persistence and replay, recipient privacy, unverified RSVP and cursor validation, organizer revisions and cancellation")
+
+
+if __name__ == "__main__":
+    {"prepare": prepare, "changes": changes, "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()

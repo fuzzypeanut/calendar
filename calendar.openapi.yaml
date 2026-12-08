@@ -1,0 +1,632 @@
+openapi: 3.1.0
+info:
+  title: FuzzyPeanut Personal Calendar
+  version: 1.0.0
+security:
+  - scopedDelegation: []
+paths:
+  /api/v1/plugins/org.example.calendar/shares/recipients:
+    post:
+      operationId: searchShareRecipients
+      description: Find eligible recipients on a writable calendar. Requires current calendar manager or owner permission.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [calendarId, query]
+              properties:
+                calendarId: { type: string, format: uuid }
+                query: { $ref: '../../contracts/recipient-discovery/v1.openapi.json#/components/schemas/Search/properties/query' }
+                cursor: { $ref: '../../contracts/recipient-discovery/v1.openapi.json#/components/schemas/Search/properties/cursor' }
+      responses:
+        '200':
+          description: Bounded page of eligible recipients
+          content:
+            application/json:
+              schema: { $ref: '../../contracts/recipient-discovery/v1.openapi.json#/components/schemas/Page' }
+        default:
+          description: Versioned platform error
+  /api/v1/plugins/org.example.calendar/export:
+    get:
+      operationId: exportCalendar
+      description: Download the current personal calendar or one authorized selected calendar. Requires full event detail access. Private event data and attendees of shared calendars are excluded according to effective permissions.
+      parameters:
+        - { name: calendarId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: iCalendar attachment. Limits are 2000 events, 4000 exceptions and 2 MiB.
+          content:
+            text/calendar:
+              schema: { type: string }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/subscriptions:
+    get:
+      operationId: listCalendarSubscriptions
+      description: List the current actor's read-only feeds and sanitized refresh results. Source URLs remain private.
+      responses:
+        '200':
+          description: Subscription status and whether any destinations are enabled
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: changeCalendarSubscription
+      description: Add a feed, change its refresh interval, queue a refresh or remove its downloaded calendar. Only operator-approved HTTPS origins are accepted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [operation, id]
+              properties:
+                operation: { enum: [add, interval, refresh, remove] }
+                id: { type: string, format: uuid }
+                name: { type: string, maxLength: 80 }
+                url: { type: string, format: uri, maxLength: 2048 }
+                minutes: { type: integer, minimum: 15, maximum: 10080 }
+      responses:
+        '200':
+          description: Subscription operation committed
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/device-calendars:
+    post:
+      operationId: checkCalDavCalendars
+      description: Verify native browser permission to include selected calendars in a new CalDAV credential.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [books]
+              properties:
+                books: { type: array, minItems: 1, maxItems: 32, items: { type: string } }
+      responses:
+        '200':
+          description: Whether every selected calendar is permitted
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/import/preview:
+    post:
+      operationId: previewCalendarImport
+      description: Parse one ICS file for a calendar the actor owns. Return duplicate candidates without writing any events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CalendarImportSource' }
+      responses:
+        '200':
+          description: Event preview with current duplicate revisions
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    maxItems: 500
+                    items:
+                      type: object
+                      required: [uid, title, date, exceptions, existing]
+                      properties:
+                        uid: { type: string }
+                        title: { type: string }
+                        date: { type: string, format: date }
+                        exceptions: { type: integer }
+                        existing:
+                          oneOf:
+                            - type: object
+                              required: [revision, title]
+                              properties:
+                                revision: { type: integer, minimum: 1 }
+                                title: { type: string }
+                            - { type: 'null' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/import:
+    post:
+      operationId: commitCalendarImport
+      description: Commit an explicit choice per file UID atomically. Replacements require the preview revision and preserve existing event privacy.
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/CalendarImportSource' }
+                - type: object
+                  required: [decisions]
+                  properties:
+                    decisions:
+                      type: object
+                      additionalProperties:
+                        oneOf:
+                          - type: object
+                            required: [action]
+                            properties:
+                              action: { enum: [create, skip] }
+                          - type: object
+                            required: [action, revision]
+                            properties:
+                              action: { const: replace }
+                              revision: { type: integer, minimum: 1 }
+      responses:
+        '200':
+          description: Number of events written
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [applied]
+                properties:
+                  applied: { type: integer, maximum: 500 }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/preferences:
+    get:
+      operationId: getSchedulingPreferences
+      description: Read the current actor's scheduling preferences in the delegated organization. Null indicates that the actor has never saved preferences.
+      responses:
+        '200':
+          description: Personal scheduling preferences or null
+          content:
+            application/json:
+              schema: { oneOf: [{ $ref: '#/components/schemas/SchedulingPreferences' }, { type: 'null' }] }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: saveSchedulingPreferences
+      description: Save personal scheduling preferences. Initialize mode copies earlier local preferences only when a server record does not already exist.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [start, end, showTime]
+              properties:
+                start: { type: integer, minimum: 0, maximum: 1438 }
+                end: { type: integer, minimum: 1, maximum: 1439 }
+                showTime: { type: boolean }
+                initialize: { type: boolean, default: false }
+      responses:
+        '200':
+          description: Current persisted preferences
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SchedulingPreferences' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/events:
+    get:
+      operationId: listEvents
+      description: List overlapping owned and shared events for the delegated actor and organization. Project fields before applying search. Dates and instants use half-open ranges. Limit 2000 events, 93 dates and 94 elapsed days.
+      parameters:
+        - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: startDate, in: query, required: true, schema: { type: string, format: date } }
+        - { name: endDate, in: query, required: true, schema: { type: string, format: date } }
+        - { name: q, in: query, schema: { type: string, maxLength: 160 } }
+        - { name: calendarId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Events in the range
+          content:
+            application/json:
+              schema: { type: array, maxItems: 2000, items: { $ref: '#/components/schemas/Event' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: changeEvent
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+        - name: If-Match
+          in: header
+          description: Required for update and delete. Use the quoted event revision from the range response.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { oneOf: [{ $ref: '#/components/schemas/Create' }, { $ref: '#/components/schemas/Update' }, { $ref: '#/components/schemas/Delete' }] }
+      responses:
+        '200':
+          description: Committed event identifier and revision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, revision]
+                properties:
+                  id: { type: string, format: uuid }
+                  revision: { type: integer, minimum: 1 }
+        '409': { $ref: '#/components/responses/Error' }
+        '412': { $ref: '#/components/responses/Error' }
+        '428': { $ref: '#/components/responses/Error' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/calendars:
+    get:
+      operationId: listCalendars
+      responses:
+        '200':
+          description: Owned calendars and current individual and organization group grants
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 200
+                items:
+                  allOf:
+                    - { $ref: '#/components/schemas/Calendar' }
+                    - { type: object, required: [access], properties: { access: { $ref: '#/components/schemas/Access' } } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: createCalendar
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          description: Must equal the calendar identifier.
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Calendar' }
+      responses:
+        '200':
+          description: Calendar created or replayed
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Calendar' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/availability:
+    get:
+      operationId: listBusyIntervals
+      description: Bounded busy intervals visible to the actor. Carries no titles, descriptions, locations or identifiers.
+      parameters:
+        - { name: calendarId, in: query, schema: { type: string, format: uuid } }
+        - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
+        - { name: startDate, in: query, required: true, schema: { type: string, format: date } }
+        - { name: endDate, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200':
+          description: Visible busy intervals
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 2000
+                items:
+                  oneOf:
+                    - type: object
+                      required: [kind, start, end]
+                      properties:
+                        kind: { const: timed }
+                        start: { type: string, format: date-time }
+                        end: { type: string, format: date-time }
+                    - { $ref: '#/components/schemas/AllDay' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/invitations:
+    get:
+      operationId: listInvitations
+      description: List the current actor's in-app invitations. An event ID requests the organizer's current RSVP roster and email delivery availability.
+      parameters:
+        - { name: eventId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Privacy-projected inbox or organizer response map
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: array
+                    maxItems: 100
+                    items: { $ref: '#/components/schemas/Invitation' }
+                  - type: object
+                    required: [responses, emailDelivery]
+                    properties:
+                      responses:
+                        type: object
+                        additionalProperties: { enum: [accepted, declined, tentative] }
+                      emailDelivery: { const: unavailable }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: respondToInvitation
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [eventId, eventRevision, response]
+              properties:
+                eventId: { type: string, format: uuid }
+                eventRevision: { type: integer, minimum: 1 }
+                response: { enum: [accepted, declined, tentative] }
+      responses:
+        '200':
+          description: The committed response for the current invitation revision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [response]
+                properties:
+                  response: { enum: [accepted, declined, tentative] }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/mail-scheduling:
+    get:
+      operationId: listPreparedMailOperations
+      description: List the organizer's persisted per-recipient Mail operations and independently stored unverified email responses. Query Mail for current delivery status.
+      parameters:
+        - { name: eventId, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200': { description: Operations, organizer identity and email response provenance }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: prepareMailOperations
+      description: Prepare durable and deduplicated operations for the organizer's current event revision. The browser submits them to the optional Mail capability after deliberate user action.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [eventId, revision, accountId, address, method]
+              properties:
+                eventId: { type: string, format: uuid }
+                revision: { type: integer, minimum: 1 }
+                accountId: { type: string, format: uuid }
+                address: { type: string, format: email }
+                method: { enum: [REQUEST, CANCEL] }
+      responses:
+        '200': { description: Persisted Mail scheduling requests }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/mail-replies:
+    get:
+      operationId: mailReplyCursor
+      responses:
+        '200': { description: Current durable reply position for the delegated organizer and organization }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: applyMailReplyPage
+      description: Validate the Mail page as unverified claims and commit accepted attendance responses together with the cursor. Cannot update an event, permissions or other attendee responses.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [after, next, items]
+              properties:
+                after: { type: string, pattern: '^(0|[1-9][0-9]{0,18})$' }
+                next: { type: string, pattern: '^(0|[1-9][0-9]{0,18})$' }
+                items: { type: array, maxItems: 100, items: { type: object } }
+      responses:
+        '200': { description: Committed cursor and number of changes }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.example.calendar/shares:
+    get:
+      operationId: listCalendarGrants
+      parameters:
+        - { name: calendarId, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: Current grants and the manager-visible policy revision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision, grants]
+                properties:
+                  revision: { type: integer, minimum: 0 }
+                  grants: { type: array, maxItems: 132, items: { $ref: '#/components/schemas/Grant' } }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: changeCalendarGrant
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
+        - { name: If-Match, in: header, required: true, schema: { type: string }, description: Quoted sharing revision }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [revision, grant]
+              properties:
+                revision: { type: integer, minimum: 0 }
+                grant: { $ref: '#/components/schemas/Grant' }
+      responses:
+        '200':
+          description: Committed or replayed grant revision
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revision]
+                properties: { revision: { type: integer, minimum: 1 } }
+        default: { $ref: '#/components/responses/Error' }
+
+components:
+  securitySchemes:
+    scopedDelegation: { type: http, scheme: bearer }
+  responses:
+    Error:
+      description: Standard error envelope
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [code, message, requestId]
+            properties:
+              code: { type: string }
+              message: { type: string }
+              requestId: { type: string, format: uuid }
+  schemas:
+    CalendarImportSource:
+      type: object
+      required: [ics]
+      properties:
+        calendarId: { type: [string, 'null'], format: uuid }
+        ics: { type: string, maxLength: 245760, description: One ICS file up to 240 KiB }
+    SchedulingPreferences:
+      type: object
+      required: [start, end, showTime]
+      properties:
+        start: { type: integer, minimum: 0, maximum: 1438, description: Local minutes after midnight }
+        end: { type: integer, minimum: 1, maximum: 1439, description: Local minutes after midnight }
+        showTime: { type: boolean }
+    Event:
+      type: object
+      required: [id, revision, details, start, end, editable]
+      properties:
+        id: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1 }
+        details: { $ref: '#/components/schemas/Details' }
+        start: { type: [string, 'null'], format: date-time }
+        end: { type: [string, 'null'], format: date-time }
+        editable: { type: boolean }
+        occurrence: { type: string, format: date, description: Original recurrence date in the series timezone }
+        seriesDetails: { $ref: '#/components/schemas/Details' }
+    Create:
+      type: object
+      additionalProperties: false
+      required: [operation, details]
+      properties:
+        operation: { const: create }
+        details: { $ref: '#/components/schemas/Details' }
+    Update:
+      type: object
+      additionalProperties: false
+      required: [operation, id, revision, details]
+      properties:
+        operation: { const: update }
+        id: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1 }
+        details: { $ref: '#/components/schemas/Details' }
+        scope: { enum: [series, occurrence, following], default: series }
+        occurrence: { type: string, format: date }
+    Delete:
+      type: object
+      additionalProperties: false
+      required: [operation, id, revision]
+      properties:
+        operation: { const: delete }
+        id: { type: string, format: uuid }
+        revision: { type: integer, minimum: 1 }
+        scope: { enum: [series, occurrence, following], default: series }
+        occurrence: { type: string, format: date }
+    Details:
+      type: object
+      additionalProperties: false
+      required: [title, description, location, when]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 256 }
+        location: { type: string, maxLength: 512 }
+        description: { type: string, maxLength: 8192 }
+        when: { oneOf: [{ $ref: '#/components/schemas/Timed' }, { $ref: '#/components/schemas/AllDay' }] }
+        calendarId: { type: string, format: uuid, description: Absent for the implicit personal calendar }
+        repeat: { $ref: '#/components/schemas/Repeat' }
+        visibility: { $ref: '#/components/schemas/Visibility' }
+        availability: { enum: [busy, free], default: busy }
+        status: { enum: [confirmed, tentative], default: confirmed }
+        attendees:
+          type: array
+          maxItems: 50
+          items: { $ref: '#/components/schemas/Attendee' }
+        reminders:
+          type: array
+          maxItems: 5
+          uniqueItems: true
+          items: { type: integer, minimum: 0, maximum: 10080 }
+    Attendee:
+      type: object
+      additionalProperties: false
+      required: [email, role]
+      properties:
+        email: { type: string, format: email, maxLength: 254 }
+        role: { enum: [required, optional] }
+        accountId: { type: string, format: uuid }
+    Invitation:
+      type: object
+      required: [eventId, eventRevision, title, date, role, response]
+      properties:
+        eventId: { type: string, format: uuid }
+        eventRevision: { type: integer, minimum: 1 }
+        title: { type: string }
+        date: { type: string, format: date }
+        role: { enum: [required, optional] }
+        response: { enum: [awaitingResponse, accepted, declined, tentative] }
+    Timed:
+      type: object
+      additionalProperties: false
+      required: [kind, start, end, timezone]
+      properties:
+        kind: { const: timed }
+        start: { type: string, description: ISO local date and time with seconds and without offset }
+        end: { type: string, description: Exclusive ISO local date and time with seconds and without offset }
+        timezone: { type: string, description: IANA timezone identifier }
+        startFold: { enum: [earlier, later], default: earlier }
+        endFold: { enum: [earlier, later], default: earlier }
+    AllDay:
+      type: object
+      additionalProperties: false
+      required: [kind, start, end]
+      properties:
+        kind: { const: allDay }
+        start: { type: string, format: date }
+        end: { type: string, format: date, description: Exclusive end date }
+
+    Calendar:
+      type: object
+      required: [id, name, color]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        color: { type: string, pattern: '^#[0-9a-f]{6}$' }
+    Access:
+      enum: [availability, limited, full, editor, manager, owner]
+    Grant:
+      type: object
+      additionalProperties: false
+      required: [calendarId, access]
+      oneOf:
+        - required: [granteeId]
+        - required: [groupId]
+      properties:
+        calendarId: { type: string, format: uuid }
+        granteeId: { type: string, format: uuid }
+        groupId: { type: string, minLength: 1, maxLength: 128 }
+        access: { enum: [availability, limited, full, editor, manager, null], description: Null withdraws the grant }
+    Visibility:
+      type: object
+      required: [kind]
+      properties:
+        kind: { enum: [default, private, custom] }
+        actors: { type: array, maxItems: 50, items: { type: string, format: uuid } }
+    Repeat:
+      type: object
+      additionalProperties: false
+      required: [frequency, interval, end]
+      properties:
+        frequency: { enum: [daily, weekly, monthly, yearly] }
+        interval: { type: integer, minimum: 1, maximum: 366 }
+        weekdays: { type: array, maxItems: 7, uniqueItems: true, items: { enum: [MO, TU, WE, TH, FR, SA, SU] } }
+        monthMode: { enum: [date, weekday], default: date }
+        end:
+          type: object
+          required: [kind]
+          properties:
+            kind: { enum: [never, date, count] }
+            date: { type: string, format: date }
+            count: { type: integer, minimum: 1, maximum: 65535 }
