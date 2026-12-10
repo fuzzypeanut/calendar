@@ -25,7 +25,7 @@ The [manifest template](manifest.template.json) is input to package staging. Run
 
 Mutation request IDs and revision checks execute in the same transaction as the event write. Calendar records actor, organization, event identifier, operation and revision in its app-owned change journal. The same transaction queues a stable audit event ID. A delivery worker sends metadata-only records to the platform Audit endpoint, retries after outages and marks successful delivery after the ledger acknowledges the event. Event titles, descriptions and locations stay in Calendar storage. The range API rejects dense requests instead of returning a partial schedule.
 
-The private owner-dev installation and production release remain separate gates. Multi-calendar, recurrence, collaboration and interchange are tracked in the [approved PRD](../../prds/calendar-proposal.md).
+The private owner-dev installation and production release remain separate gates. Multi-calendar, recurrence, collaboration and interchange are tracked in the [approved PRD](../../prds/Todo/0012-calendar-proposal.md).
 
 ## Increment 2 development
 
