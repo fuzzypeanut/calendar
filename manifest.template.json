@@ -4,7 +4,7 @@
   "name": "Calendar",
   "description": "Personal scheduling with timed and all-day events.",
   "publisher": "org.example",
-  "version": "1.0.0-dev.10",
+  "version": "1.0.0-dev.14",
   "license": "Apache-2.0",
   "category": "application",
   "platform": ">=1.0.0 <2.0.0",

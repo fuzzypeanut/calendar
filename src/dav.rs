@@ -255,10 +255,10 @@ fn status(response: &mut String, href: &str, properties: &str) {
 }
 
 async fn writable(db: &mut PgConnection, who: &Claims, calendar: &Collection) -> Result<bool, Fault> {
-    if calendar.access != Access::Owner {
+    if calendar.access < Access::Editor {
         return Ok(false);
     }
-    match crate::subscriptions::check_writable(db, &who.organization_id, who.sub, calendar.id).await {
+    match crate::subscriptions::check_writable(db, &who.organization_id, calendar.owner, calendar.id).await {
         Ok(()) => Ok(true),
         Err(Fault(StatusCode::FORBIDDEN, _, _)) => Ok(false),
         Err(error) => Err(error),
@@ -303,6 +303,12 @@ fn conditional<'a>(headers: &'a HeaderMap, key: header::HeaderName) -> Result<Op
     Ok(value)
 }
 
+// Attendees or reminders in a body, on the event or any exception.
+fn adds_scheduling(event: &crate::interchange_import::Imported) -> bool {
+    std::iter::once(&event.details).chain(event.exceptions.values().flatten())
+        .any(|details| !details.attendees.is_empty() || !details.reminders.is_empty())
+}
+
 async fn write(
     app: &App, who: &Claims, key: &str, name: &str, method: Method, headers: HeaderMap, body: Bytes,
 ) -> Result<Response, Fault> {
@@ -327,31 +333,57 @@ async fn write(
 
     let mut tx = app.db.begin().await?;
     let calendar = collection(app,&mut tx,who,key).await?;
-    if calendar.access != Access::Owner { return Err(DENIED); }
-    if let Some(id) = calendar.id {
-        sharing::calendar_access(app,&mut tx,who,id,true).await?;
-    }
-    crate::subscriptions::check_writable(&mut tx,&who.organization_id,who.sub,calendar.id).await?;
+    // Re-read access under the calendar row lock so a withdrawn grant denies this write
+    // and concurrent writers to one shared calendar serialize.
+    let access = match calendar.id {
+        Some(id) => sharing::calendar_access(app,&mut tx,who,id,true).await?.1,
+        None => Access::Owner,
+    };
+    if access < Access::Editor { return Err(DENIED); }
+    let owner = calendar.owner;
+    let shared = owner != who.sub;
+    crate::subscriptions::check_writable(&mut tx,&who.organization_id,owner,calendar.id).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("calendar-import:{}:{}",who.organization_id,who.sub)).execute(&mut *tx).await?;
+        .bind(format!("calendar-import:{}:{}",who.organization_id,owner)).execute(&mut *tx).await?;
 
     let native_id = stem.parse::<Uuid>().ok().filter(|id| id.to_string()==stem && !id.is_nil());
     let current: Option<Stored> = sqlx::query_as(
         "SELECT id,revision,ical_uid,details FROM calendar_events
          WHERE organization_id=$1 AND owner_id=$2 AND calendar_id IS NOT DISTINCT FROM $3::uuid
          AND (dav_name=$4 OR (dav_name IS NULL AND id=$5)) FOR UPDATE",
-    ).bind(&who.organization_id).bind(who.sub).bind(calendar.id).bind(name).bind(native_id)
+    ).bind(&who.organization_id).bind(owner).bind(calendar.id).bind(name).bind(native_id)
         .fetch_optional(&mut *tx).await?;
 
     let digest = Sha256::digest(&body);
     let code = if let Some(current) = current {
-        let resources=interchange::resources(&mut tx,who,who.sub,calendar.id,Access::Owner,None,Some(current.id)).await?;
+        let resources=interchange::resources(&mut tx,who,owner,calendar.id,access,None,Some(current.id)).await?;
         let tag=resources.first().map(|entry|etag(&wire(entry))).ok_or(STALE)?;
         if if_match != Some(tag.as_str()) { return Err(STALE); }
+        if shared {
+            // Like the browser, editors may not replace or remove scheduling or reminder
+            // data, nor content that is private to them, including on exceptions.
+            let overrides: Vec<Option<sqlx::types::Json<crate::event::Details>>> = sqlx::query_scalar(
+                "SELECT details FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3",
+            ).bind(&who.organization_id).bind(owner).bind(current.id).fetch_all(&mut *tx).await?;
+            let restricted = |details: &crate::event::Details| {
+                !details.attendees.is_empty() || !details.reminders.is_empty()
+                    || details.permitted(who.sub, access) < Access::Editor
+            };
+            if restricted(&current.details.0) || overrides.iter().flatten().any(|details| restricted(&details.0)) {
+                return Err(STALE);
+            }
+        }
         let revision=current.revision.checked_add(1).ok_or(INVALID)?;
         if let Some(mut event) = event {
             let uid=current.ical_uid.unwrap_or_else(||format!("{}@calendar.fuzzypeanut",current.id));
             if uid != event.uid { return Err(STALE); }
+            if shared {
+                if adds_scheduling(&event) { return Err(STALE); }
+                // Exceptions inherit the owner's event visibility in store_event.
+                for details in event.exceptions.values_mut().flatten() {
+                    details.visibility = crate::event::Visibility::Default;
+                }
+            }
             event.details.visibility=current.details.visibility.clone();
             event.details.reminders=current.details.reminders.clone();
             for attendee in &mut event.details.attendees {
@@ -360,10 +392,10 @@ async fn write(
                 }
             }
             if !event.details.valid_collaboration() { return Err(INVALID); }
-            import::store_event(&mut tx,who,calendar.id,event,current.id,revision,None,&digest[..]).await?;
+            import::store_event(&mut tx,who,owner,calendar.id,event,current.id,revision,None,&digest[..]).await?;
         } else {
             sqlx::query("DELETE FROM calendar_events WHERE organization_id=$1 AND owner_id=$2 AND id=$3")
-                .bind(&who.organization_id).bind(who.sub).bind(current.id).execute(&mut *tx).await?;
+                .bind(&who.organization_id).bind(owner).bind(current.id).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO calendar_event_changes (organization_id,owner_id,request_id,request_digest,event_id,revision,operation)
                 VALUES ($1,$2,$3,$4,$5,$6,'delete')")
                 .bind(&who.organization_id).bind(who.sub).bind(Uuid::new_v4()).bind(&digest[..])
@@ -373,11 +405,16 @@ async fn write(
     } else {
         let event=event.ok_or(STALE)?;
         if if_none != Some("*") { return Err(STALE); }
-        if import::matching(&mut tx,who,calendar.id,&event.uid).await?.is_some() {
+        if shared && (adds_scheduling(&event)
+            || std::iter::once(&event.details).chain(event.exceptions.values().flatten())
+                .any(|details| details.visibility != crate::event::Visibility::Default)) {
+            return Err(DENIED);
+        }
+        if import::matching(&mut tx,who,owner,calendar.id,&event.uid).await?.is_some() {
             return Err(Fault(StatusCode::CONFLICT,"CALDAV_UID_CONFLICT","This calendar already contains the event UID."));
         }
         let id=native_id.unwrap_or_else(Uuid::new_v4);
-        import::store_event(&mut tx,who,calendar.id,event,id,1,Some(name),&digest[..]).await?;
+        import::store_event(&mut tx,who,owner,calendar.id,event,id,1,Some(name),&digest[..]).await?;
         StatusCode::CREATED
     };
     tx.commit().await?;

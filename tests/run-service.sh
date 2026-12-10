@@ -114,8 +114,10 @@ SQL
             fixture increment-two
             if [[ "${CALENDAR_GROUP_TEST:-0}" == 1 ]]; then
                 fixture group-sharing
+                if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav-group-write; fi
                 command_as_migrator authorization "$authorization" install-policy calendar-test calendar-test 1 /fixture/policy-withdrawn
                 fixture group-withdrawn
+                if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav-group-withdrawn; fi
             fi
         fi
         if [[ "${CALENDAR_INCREMENT_THREE:-0}" == 1 ]]; then
@@ -176,7 +178,26 @@ SQL
         fi
         if [[ "${CALENDAR_INTERCHANGE_TEST:-0}" == 1 ]]; then fixture interchange; fi
         if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then fixture subscriptions; fi
-        if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav; fi
+        if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then
+            fixture caldav
+            fixture caldav-shared
+            delivered=0
+            for _ in $(seq 1 20); do
+                delivered=$(compose exec -T postgres sh -ec 'export PGUSER=fp_audit_runtime PGPASSWORD="$(cat /fixture/third-runtime)"
+                    exec psql -XAt -v ON_ERROR_STOP=1 -v target="$(cat /fixture/caldav-shared-event)" -d fp_audit' <<'SQL'
+SELECT count(DISTINCT payload->>'action') FROM audit_record
+WHERE organization='calendar-test' AND payload->>'target'=:'target'
+AND payload->>'actorId'='46de3c9a-04d8-41ce-a54e-dde67e4dcbac'
+AND payload->>'action' IN ('org.example.calendar.event.create','org.example.calendar.event.update',
+    'org.example.calendar.event.delete');
+SQL
+)
+                if [[ "$delivered" == 3 ]]; then break; fi
+                sleep 1
+            done
+            [[ "$delivered" == 3 ]]
+            echo 'PASS platform Audit attributes shared-calendar CalDAV create, update and delete to the editor'
+        fi
         exit 0
     fi
     sleep 1

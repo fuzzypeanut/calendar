@@ -386,6 +386,7 @@ def subscriptions():
         time.sleep(1)
     event, = events
     assert event["details"]["title"]=="Read-only subscription fixture" and not event["editable"]
+    assert "<write/>" not in privileges(dav(f"calendars/{sub['id']}/",books=(sub["id"],))[0])
     assert request(path="subscriptions",actor=OTHER)["items"]==[]
     request(query=query,actor=OTHER,expected=403)
     request(dict(operation="delete",id=event["id"],revision=event["revision"]),revision=event["revision"],expected=403)
@@ -485,6 +486,206 @@ def caldav():
     call(resource,method="GET",expected=404)
     print("PASS CalDAV create, conditional update and delete, duplicate UID denial, concurrent writes and stale native-edit ETags")
     print("PASS direct scoped CalDAV discovery, multiget, stable ETags, credential-purpose and tenant rejection")
+
+
+def dav(tail, *, actor=ACTOR, books=("personal",), method="PROPFIND", expected=207, body=None, headers=None, org=ORG):
+    """Send one CalDAV request with a device credential; expected=None returns the status."""
+    tls = ssl.create_default_context(cafile=ROOT / "ca.crt")
+    tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
+    claims = dict(device_protocol="caldav", device_books=list(books))
+    req = Request(PATH.rsplit("/", 1)[0] + "/dav/" + tail, data=body, method=method, headers={
+        "Depth": "1", "Authorization": "Bearer " + proof(org, actor, **claims), **(headers or {})})
+    try:
+        response = urlopen(req, context=tls, timeout=10)
+    except HTTPError as error:
+        response = error
+    with response:
+        content = response.read().decode()
+        if expected is None:
+            return response.status
+        assert response.status == expected, (method, tail, actor, response.status, expected, content)
+        return content, response.headers
+
+
+def vevent(uid, summary, extra=""):
+    return ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+            f"UID:{uid}\r\nDTSTAMP:20261207T120000Z\r\nSUMMARY:{summary}\r\n"
+            "DTSTART;VALUE=DATE:20261209\r\nDTEND;VALUE=DATE:20261210\r\n" + extra +
+            "END:VEVENT\r\nEND:VCALENDAR\r\n").encode()
+
+
+def privileges(content):
+    """Return the current-user-privilege-set of the collection in a PROPFIND response."""
+    start = content.index("<current-user-privilege-set>")
+    return content[start:content.index("</current-user-privilege-set>", start)]
+
+
+def caldav_shared():
+    calendar_id = str(uuid4())
+    request(dict(id=calendar_id, name="CalDAV shared fixture", color="#23716c"), path="calendars", key=calendar_id)
+    books, home = (calendar_id,), f"calendars/{calendar_id}/"
+    revision = [0]
+
+    def share(level):
+        request(dict(revision=revision[0], grant=dict(calendarId=calendar_id, granteeId=OTHER, access=level)),
+                path="shares", revision=revision[0])
+        revision[0] += 1
+
+    def owner(tail="", **options):
+        return dav(home + tail, books=books, **options)
+
+    def other(tail="", **options):
+        return dav(home + tail, actor=OTHER, books=books, **options)
+
+    def tag(tail, who=owner):
+        return {"If-Match": who(tail, method="GET", expected=200)[1]["ETag"]}
+
+    def stored(title):
+        return request(query=RANGE + "&calendarId=" + calendar_id + "&q=" + title.replace(" ", "+"))
+
+    create = {"If-None-Match": "*"}
+    owner("seed.ics", method="PUT", body=vevent("shared-seed@example.test", "Shared seed"), expected=201, headers=create)
+    seed_tag = tag("seed.ics")
+    assert "<write/>" in privileges(owner(method="PROPFIND")[0])
+
+    # Ungranted, availability, limited and full actors cannot write; full can read but sees no write privilege.
+    for level in (None, "availability", "limited", "full"):
+        if level:
+            share(level)
+        if level == "full":
+            assert "<write/>" not in privileges(other(method="PROPFIND")[0])
+            assert tag("seed.ics", other) == seed_tag
+        else:
+            other(method="PROPFIND", expected=403)
+        other("denied.ics", method="PUT", body=vevent("denied@example.test", "Denied"), expected=403, headers=create)
+        other("seed.ics", method="PUT", body=vevent("shared-seed@example.test", "Denied update"), expected=403,
+              headers=seed_tag)
+        other("seed.ics", method="DELETE", expected=403, headers=seed_tag)
+    assert tag("seed.ics") == seed_tag and not stored("Denied")
+    print("PASS CalDAV writes denied to ungranted, availability, limited and full grants without changing the event")
+
+    share("editor")
+    assert "<write/>" in privileges(other(method="PROPFIND")[0])
+    other("editor.ics", method="PUT", body=vevent("editor@example.test", "Editor created"), expected=201, headers=create)
+    created, = stored("Editor created")
+    write("caldav-shared-event", created["id"])
+    assert "SUMMARY:Editor created" in owner("editor.ics", method="GET", expected=200)[0]
+    first = tag("editor.ics", other)
+    other("editor.ics", method="PUT", body=vevent("editor@example.test", "Editor updated"), expected=412,
+          headers={"If-Match": '"stale"'})
+    other("editor.ics", method="PUT", body=vevent("editor@example.test", "Editor updated"), expected=204, headers=first)
+    assert stored("Editor updated") and not stored("Editor created")
+    other("editor.ics", method="DELETE", expected=412, headers=first)
+    other("editor.ics", method="DELETE", expected=204, headers=tag("editor.ics", other))
+    assert not stored("Editor updated")
+    owner("editor.ics", method="GET", expected=404)
+    print("PASS CalDAV editor create, conditional update and delete stored under the calendar owner, stale ETag denial")
+
+    other("private.ics", method="PUT", body=vevent("private@example.test", "Editor private", "CLASS:PRIVATE\r\n"),
+          expected=403, headers=create)
+    other("invite.ics", method="PUT", expected=403, headers=create, body=vevent(
+        "invite@example.test", "Editor invite", "ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:friend@example.test\r\n"))
+    assert not stored("Editor private") and not stored("Editor invite")
+    other("seed.ics", method="PUT", expected=412, headers=tag("seed.ics", other), body=vevent(
+        "shared-seed@example.test", "Shared seed", "ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:friend@example.test\r\n"))
+    other("seed.ics", method="PUT", expected=204, headers=tag("seed.ics", other),
+          body=vevent("shared-seed@example.test", "Shared seed kept", "CLASS:PRIVATE\r\n"))
+    kept, = stored("Shared seed kept")
+    assert kept["details"]["visibility"] == {"kind": "default"}
+    custom = request(dict(operation="create", details={**DETAILS, "title": "Custom shared", "calendarId": calendar_id,
+                     "visibility": {"kind": "custom", "actors": [OTHER]}}))
+    other(custom["id"] + ".ics", method="PUT", expected=204, headers=tag(custom["id"] + ".ics", other),
+          body=vevent(custom["id"] + "@calendar.fuzzypeanut", "Custom shared edited"))
+    edited, = stored("Custom shared edited")
+    assert edited["details"]["visibility"] == {"kind": "custom", "actors": [OTHER]}
+    print("PASS CalDAV non-owner creates keep default visibility and updates preserve the owner's visibility")
+
+    reminded = request(dict(operation="create", details={**DETAILS, "title": "Reminded shared",
+                       "calendarId": calendar_id, "reminders": [15]}))
+    owner("invited.ics", method="PUT", expected=201, headers=create, body=vevent(
+        "invited@example.test", "Invited shared", "ATTENDEE;ROLE=REQ-PARTICIPANT:mailto:friend@example.test\r\n"))
+    owner("exception.ics", method="PUT", expected=201, headers=create, body=(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:exception@example.test\r\nDTSTAMP:20261207T120000Z\r\n"
+        "SUMMARY:Series shared\r\nDTSTART;VALUE=DATE:20261208\r\nDTEND;VALUE=DATE:20261209\r\n"
+        "RRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:exception@example.test\r\n"
+        "DTSTAMP:20261207T120000Z\r\nRECURRENCE-ID;VALUE=DATE:20261209\r\nSUMMARY:Private exception\r\n"
+        "CLASS:PRIVATE\r\nDTSTART;VALUE=DATE:20261209\r\nDTEND;VALUE=DATE:20261210\r\nEND:VEVENT\r\n"
+        "END:VCALENDAR\r\n").encode())
+    hidden = request(dict(operation="create", details={**DETAILS, "title": "Hidden shared",
+                     "calendarId": calendar_id, "visibility": {"kind": "private"}}))
+    other(hidden["id"] + ".ics", method="GET", expected=404)
+    for name, uid, editor_tag in (
+        (reminded["id"] + ".ics", reminded["id"] + "@calendar.fuzzypeanut", tag(reminded["id"] + ".ics", other)),
+        ("invited.ics", "invited@example.test", tag("invited.ics", other)),
+        ("exception.ics", "exception@example.test", tag("exception.ics", other)),
+        (hidden["id"] + ".ics", hidden["id"] + "@calendar.fuzzypeanut", tag(hidden["id"] + ".ics")),
+    ):
+        before = owner(name, method="GET", expected=200)[0]
+        other(name, method="PUT", body=vevent(uid, "Overwritten by editor"), expected=412, headers=editor_tag)
+        other(name, method="DELETE", expected=412, headers=editor_tag)
+        assert owner(name, method="GET", expected=200)[0] == before
+    assert stored("Reminded shared")[0]["details"]["reminders"] == [15]
+    assert "SUMMARY:Private exception" in owner("exception.ics", method="GET", expected=200)[0]
+    print("PASS CalDAV editors cannot replace or delete events with attendees, reminders, private exceptions or private details")
+
+    shared_tag = tag("seed.ics")
+    assert tag("seed.ics", other) == shared_tag
+    racers = [(owner, "Owner race"), (other, "Editor race")]
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        outcomes = list(workers.map(lambda racer: racer[0]("seed.ics", method="PUT", expected=None, headers=shared_tag,
+                                    body=vevent("shared-seed@example.test", racer[1])), racers))
+    assert sorted(outcomes) == [204, 412], outcomes
+    winner = racers[outcomes.index(204)][1]
+    assert len(stored(winner)) == 1 and not stored(racers[outcomes.index(412)][1])
+    print("PASS concurrent owner and editor CalDAV writes with one ETag commit exactly once")
+
+    share("manager")
+    assert "<write/>" in privileges(other(method="PROPFIND")[0])
+    other("seed.ics", method="PUT", body=vevent("shared-seed@example.test", "Manager updated"), expected=204,
+          headers=tag("seed.ics", other))
+    other("manager.ics", method="PUT", body=vevent("manager@example.test", "Manager created"), expected=201,
+          headers=create)
+    other("manager.ics", method="DELETE", expected=204, headers=tag("manager.ics", other))
+    assert stored("Manager updated") and not stored("Manager created")
+    print("PASS CalDAV manager create, update and delete")
+
+    current = tag("seed.ics", other)
+    share(None)
+    other("seed.ics", method="PUT", body=vevent("shared-seed@example.test", "After revoke"), expected=403,
+          headers=current)
+    other("revoked.ics", method="PUT", body=vevent("revoked@example.test", "After revoke"), expected=403, headers=create)
+    dav(home + "seed.ics", actor=OTHER, books=books, org="different-organization", method="PUT",
+        body=vevent("shared-seed@example.test", "After revoke"), expected=403, headers=current)
+    dav(home + "seed.ics", actor=OTHER, books=("personal",), method="PUT",
+        body=vevent("shared-seed@example.test", "After revoke"), expected=404, headers=current)
+    assert not stored("After revoke") and stored("Manager updated")
+    print("PASS revoked, cross-organization and unscoped CalDAV writes are denied on the next request")
+
+
+def caldav_group_write():
+    calendar_id = str(uuid4())
+    request(dict(id=calendar_id, name="CalDAV group fixture", color="#23716c"), path="calendars", key=calendar_id)
+    request(dict(revision=0, grant=dict(calendarId=calendar_id, groupId="calendar-team", access="editor")),
+            path="shares", revision=0)
+    home = f"calendars/{calendar_id}/"
+    dav(home + "group.ics", actor=OTHER, books=(calendar_id,), method="PUT", expected=201,
+        headers={"If-None-Match": "*"}, body=vevent("group-write@example.test", "Group editor created"))
+    assert "SUMMARY:Group editor created" in dav(home + "group.ics", books=(calendar_id,), method="GET",
+                                                 expected=200)[0]
+    write("caldav-group-calendar", calendar_id)
+    print("PASS group-derived editor CalDAV write with live Authorization")
+
+
+def caldav_group_withdrawn():
+    calendar_id = (ROOT / "caldav-group-calendar").read_text()
+    home, books = f"calendars/{calendar_id}/", (calendar_id,)
+    content, headers = dav(home + "group.ics", books=books, method="GET", expected=200)
+    dav(home + "group.ics", actor=OTHER, books=books, method="PUT", expected=403,
+        headers={"If-Match": headers["ETag"]}, body=vevent("group-write@example.test", "Group withdrawn"))
+    dav(home + "group.ics", actor=OTHER, books=books, method="DELETE", expected=403,
+        headers={"If-Match": headers["ETag"]})
+    assert dav(home + "group.ics", books=books, method="GET", expected=200)[0] == content
+    print("PASS group membership withdrawal denies the next CalDAV write")
 
 
 def group_sharing():
@@ -647,4 +848,4 @@ def mail_scheduling():
 
 
 if __name__ == "__main__":
-    {"prepare": prepare, "changes": changes, "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
+    {"prepare": prepare, "changes": changes, "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
