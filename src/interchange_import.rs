@@ -500,6 +500,7 @@ async fn scope(
 pub(crate) async fn matching(
     db: &mut PgConnection,
     who: &Claims,
+    owner: Uuid,
     calendar: Option<Uuid>,
     uid: &str,
 ) -> Result<Option<Existing>, Fault> {
@@ -512,7 +513,7 @@ pub(crate) async fn matching(
          AND (ical_uid=$4 OR (ical_uid IS NULL AND id=$5)) LIMIT 2",
     )
     .bind(&who.organization_id)
-    .bind(who.sub)
+    .bind(owner)
     .bind(calendar)
     .bind(uid)
     .bind(native)
@@ -539,7 +540,7 @@ pub(crate) async fn preview(
     scope(&app, &mut db, &who, payload.calendar_id, false).await?;
     let mut items = Vec::with_capacity(events.len());
     for event in events {
-        let existing = matching(&mut db, &who, payload.calendar_id, &event.uid).await?;
+        let existing = matching(&mut db, &who, who.sub, payload.calendar_id, &event.uid).await?;
         items.push(json!({
             "uid":event.uid, "title":event.details.title(), "date":event.details.date(),
             "exceptions":event.exceptions.len(),
@@ -611,7 +612,7 @@ pub(crate) async fn commit(
         if matches!(decision, Decision::Skip) {
             continue;
         }
-        let found = matching(&mut tx, &who, payload.calendar_id, &event.uid).await?;
+        let found = matching(&mut tx, &who, who.sub, payload.calendar_id, &event.uid).await?;
         event.details.calendar_id = payload.calendar_id;
         let (id, revision) = match (decision, found) {
             (Decision::Create, None) => (Uuid::new_v4(), 1),
@@ -625,7 +626,7 @@ pub(crate) async fn commit(
             }
             _ => return Err(STALE),
         };
-        store_event(&mut tx,&who,payload.calendar_id,event,id,revision,None,&digest[..]).await?;
+        store_event(&mut tx,&who,who.sub,payload.calendar_id,event,id,revision,None,&digest[..]).await?;
         applied += 1;
     }
     sqlx::query(
@@ -636,8 +637,9 @@ pub(crate) async fn commit(
     Ok(Json(json!({"applied":applied})))
 }
 
+// Event and exception rows belong to the calendar owner; the change record names the acting user.
 pub(crate) async fn store_event(
-    db: &mut PgConnection, who: &Claims, calendar: Option<Uuid>, mut event: Imported,
+    db: &mut PgConnection, who: &Claims, owner: Uuid, calendar: Option<Uuid>, mut event: Imported,
     id: Uuid, revision: i64, dav_name: Option<&str>, digest: &[u8],
 ) -> Result<(), Fault> {
     let operation = if revision == 1 { "create" } else { "update" };
@@ -648,13 +650,13 @@ pub(crate) async fn store_event(
             "INSERT INTO calendar_events
              (organization_id,owner_id,id,calendar_id,ical_uid,details,timed,all_day,ical_timezones,dav_name)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING",
-        ).bind(&who.organization_id).bind(who.sub).bind(id).bind(calendar).bind(&event.uid)
+        ).bind(&who.organization_id).bind(owner).bind(id).bind(calendar).bind(&event.uid)
             .bind(DbJson(event.details.clone())).bind(timed).bind(all_day).bind(DbJson(&event.timezones)).bind(dav_name).execute(&mut *db).await?
     } else {
         sqlx::query(
             "UPDATE calendar_events SET revision=$4,ical_uid=$5,details=$6,timed=$7,all_day=$8,ical_timezones=$9,recurrence_cutoff=NULL
              WHERE organization_id=$1 AND owner_id=$2 AND id=$3 AND revision=$4-1",
-        ).bind(&who.organization_id).bind(who.sub).bind(id).bind(revision).bind(&event.uid)
+        ).bind(&who.organization_id).bind(owner).bind(id).bind(revision).bind(&event.uid)
             .bind(DbJson(event.details.clone())).bind(timed).bind(all_day).bind(DbJson(&event.timezones)).execute(&mut *db).await?
     };
     if affected.rows_affected() != 1 {
@@ -667,13 +669,13 @@ pub(crate) async fn store_event(
          AND details->'visibility'->>'kind' IN ('private','custom')",
         )
         .bind(&who.organization_id)
-        .bind(who.sub)
+        .bind(owner)
         .bind(id)
         .fetch_all(&mut *db)
         .await?;
     let private_exceptions: BTreeMap<_, _> = private_exceptions.into_iter().collect();
     sqlx::query("DELETE FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3")
-        .bind(&who.organization_id).bind(who.sub).bind(id).execute(&mut *db).await?;
+        .bind(&who.organization_id).bind(owner).bind(id).execute(&mut *db).await?;
     for (date, mut details) in event.exceptions {
         if let Some(details) = &mut details {
             details.calendar_id = calendar;
@@ -694,7 +696,7 @@ pub(crate) async fn store_event(
         sqlx::query(
             "INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date,details,timed,all_day)
              VALUES ($1,$2,$3,$4,$5,$6,$7)",
-        ).bind(&who.organization_id).bind(who.sub).bind(id).bind(date).bind(details.map(DbJson))
+        ).bind(&who.organization_id).bind(owner).bind(id).bind(date).bind(details.map(DbJson))
             .bind(timed).bind(all_day).execute(&mut *db).await?;
     }
     sqlx::query(
