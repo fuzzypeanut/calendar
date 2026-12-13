@@ -105,7 +105,7 @@ for _ in $(seq 1 20); do
 SELECT count(*) FROM audit_record
 WHERE organization = 'calendar-test'
 AND payload->>'actorId' = 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
-AND payload->>'action' IN ('org.example.calendar.event.create', 'org.example.calendar.event.update')
+AND payload->>'action' IN ('org.fuzzypeanut.calendar.event.create', 'org.fuzzypeanut.calendar.event.update')
 AND payload::text NOT LIKE '%Private%' AND payload::text NOT LIKE '%Confidential%';
 SQL
     then
@@ -129,7 +129,7 @@ SQL
                 replies=$(compose exec -T postgres sh -ec 'export PGUSER=fp_audit_runtime PGPASSWORD="$(cat /fixture/third-runtime)"
                     exec psql -XAt -v ON_ERROR_STOP=1 -d fp_audit' <<'SQL'
 SELECT count(*) FROM audit_record
-WHERE organization='calendar-test' AND payload->>'action'='org.example.calendar.event.invitation.update'
+WHERE organization='calendar-test' AND payload->>'action'='org.fuzzypeanut.calendar.event.invitation.update'
 AND payload->>'actorId'='46de3c9a-04d8-41ce-a54e-dde67e4dcbac'
 AND payload::text NOT LIKE '%example.test%';
 SQL
@@ -188,8 +188,8 @@ SQL
 SELECT count(DISTINCT payload->>'action') FROM audit_record
 WHERE organization='calendar-test' AND payload->>'target'=:'target'
 AND payload->>'actorId'='46de3c9a-04d8-41ce-a54e-dde67e4dcbac'
-AND payload->>'action' IN ('org.example.calendar.event.create','org.example.calendar.event.update',
-    'org.example.calendar.event.delete');
+AND payload->>'action' IN ('org.fuzzypeanut.calendar.event.create','org.fuzzypeanut.calendar.event.update',
+    'org.fuzzypeanut.calendar.event.delete');
 SQL
 )
                 if [[ "$delivered" == 3 ]]; then break; fi

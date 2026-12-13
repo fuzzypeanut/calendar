@@ -23,7 +23,7 @@
   })
 
   $effect(() => context.subscribeOptionalCapabilities?.(bindings => {
-    available = Boolean(bindings['org.example.contacts.lookup'])
+    available = Boolean(bindings['org.fuzzypeanut.contacts.lookup'])
   }))
 
   $effect(() => {
@@ -33,7 +33,7 @@
     const request = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const response = await fetch('/api/v1/plugins/org.example.contacts/suggestions?' + new URLSearchParams({q:query}), {
+        const response = await fetch('/api/v1/plugins/org.fuzzypeanut.contacts/suggestions?' + new URLSearchParams({q:query}), {
           headers: {'X-FP-Organization':context.organization},
           signal: AbortSignal.any([request.signal, context.signal])
         })

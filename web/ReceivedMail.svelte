@@ -24,13 +24,13 @@
   const submitted = $state<Record<string,string>>({})
 
   $effect(() => context.subscribeOptionalCapabilities?.(bindings => {
-    available = Boolean(bindings['org.example.mail.scheduling'])
+    available = Boolean(bindings['org.fuzzypeanut.mail.scheduling'])
     if (!available) { senders = []; account = ''; invitations = [] }
   }))
 
   async function mail<T>(path: string, body?: unknown): Promise<T> {
     if (!available) throw new Error('Mail is unavailable.')
-    const response = await fetch('/api/v1/plugins/org.example.mail' + path,{
+    const response = await fetch('/api/v1/plugins/org.fuzzypeanut.mail' + path,{
       method:body === undefined ? 'GET' : 'POST',
       headers:{'X-FP-Organization':context.organization,...(body===undefined ? {} : {'Content-Type':'application/json'})},
       body:body===undefined ? undefined : JSON.stringify(body), credentials:'same-origin',

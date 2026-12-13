@@ -20,7 +20,7 @@ use crate::{
 };
 
 const ROOT: &str = "/dav/caldav/";
-const PRIVATE: &str = "/api/v1/plugins/org.example.calendar/dav";
+const PRIVATE: &str = "/api/v1/plugins/org.fuzzypeanut.calendar/dav";
 const LIMIT: usize = 4 * 1024 * 1024;
 const NOT_FOUND: Fault = Fault(
     StatusCode::NOT_FOUND,

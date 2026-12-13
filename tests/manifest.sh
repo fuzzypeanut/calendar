@@ -12,7 +12,7 @@ docker run --rm --network bridge -v "$PWD/components/calendar:/components/calend
     work=$(mktemp -d)
     printf "fixture-oci-manifest" > "$work/image"; digest=$(sha256sum "$work/image" | cut -d" " -f1); cp "$work/image" "$work/$digest"
     python -B /components/calendar/package.py "localhost/fuzzypeanut-calendar@sha256:$digest" /dist/main.js "$work" \
-        org.example.fixture-key > "$work/manifest.json"
+        org.fuzzypeanut.fixture-key > "$work/manifest.json"
     python -B - "$work/manifest.json" <<PY
 import json, sys
 from jsonschema import Draft202012Validator
@@ -22,10 +22,12 @@ manifest["integrity"]["signature"] = "A" * 86  # The publisher signs these exact
 errors = sorted(Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(manifest), key=lambda e: e.path)
 for error in errors: print("SCHEMA", list(error.path), error.message[:200])
 assert not errors
+assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
+    and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
 print("PASS Calendar manifest validates against the platform manifest schema")
-assert manifest["dependencies"] == [{"id": "org.example.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": False}], manifest["dependencies"]
+assert manifest["dependencies"] == [{"id": "org.fuzzypeanut.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": False}], manifest["dependencies"]
 consumed = {c["id"]: c["optional"] for c in manifest["capabilities"]["consumed"]}
-assert consumed == {"org.example.contacts.lookup": True, "org.example.mail.scheduling": True}, consumed
+assert consumed == {"org.fuzzypeanut.contacts.lookup": True, "org.fuzzypeanut.mail.scheduling": True}, consumed
 route = manifest["registrations"]["routes"][0]
 assert manifest["capabilities"]["provided"] == [{"id": manifest["id"] + ".caldav", "version": "1.0.0", "route": route["id"],
                                                  "contract": route["contract"]}], manifest["capabilities"]["provided"]

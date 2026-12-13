@@ -39,9 +39,9 @@ use sqlx::{
 use std::{fs, net::SocketAddr, path::Path, sync::Arc};
 use uuid::Uuid;
 
-const PLUGIN: &str = "org.example.calendar";
-const ACTION: &str = "org.example.calendar.personal";
-const PATH: &str = "/api/v1/plugins/org.example.calendar/events";
+const PLUGIN: &str = "org.fuzzypeanut.calendar";
+const ACTION: &str = "org.fuzzypeanut.calendar.personal";
+const PATH: &str = "/api/v1/plugins/org.fuzzypeanut.calendar/events";
 const BUNDLE: &str = "/run/fp/workload";
 
 #[derive(Deserialize)]
@@ -262,37 +262,37 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route(PATH, get(routes::list).post(routes::change))
         .route(
-            "/api/v1/plugins/org.example.calendar/calendars",
+            "/api/v1/plugins/org.fuzzypeanut.calendar/calendars",
             get(calendars::list).post(calendars::create),
         )
         .route(
-            "/api/v1/plugins/org.example.calendar/shares",
+            "/api/v1/plugins/org.fuzzypeanut.calendar/shares",
             get(sharing::list).post(sharing::change),
         )
         .route(
-            "/api/v1/plugins/org.example.calendar/shares/recipients",
+            "/api/v1/plugins/org.fuzzypeanut.calendar/shares/recipients",
             axum::routing::post(sharing::search).layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
-            "/api/v1/plugins/org.example.calendar/availability",
+            "/api/v1/plugins/org.fuzzypeanut.calendar/availability",
             get(routes::availability),
         )
-        .route("/api/v1/plugins/org.example.calendar/invitations", get(invitations::list).post(invitations::reply))
-        .route("/api/v1/plugins/org.example.calendar/mail-scheduling", get(mail_scheduling::list).post(mail_scheduling::prepare))
-        .route("/api/v1/plugins/org.example.calendar/mail-replies", get(mail_scheduling::cursor).post(mail_scheduling::replies))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/invitations", get(invitations::list).post(invitations::reply))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/mail-scheduling", get(mail_scheduling::list).post(mail_scheduling::prepare))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/mail-replies", get(mail_scheduling::cursor).post(mail_scheduling::replies))
         .route(
-            "/api/v1/plugins/org.example.calendar/preferences",
+            "/api/v1/plugins/org.fuzzypeanut.calendar/preferences",
             get(preferences::get).post(preferences::save),
         )
-        .route("/api/v1/plugins/org.example.calendar/export", get(interchange::export))
-        .route("/api/v1/plugins/org.example.calendar/device-calendars", axum::routing::post(dav::device_calendars))
-        .route("/api/v1/plugins/org.example.calendar/dav/", axum::routing::any(dav::serve))
-        .route("/api/v1/plugins/org.example.calendar/dav/{*path}", axum::routing::any(dav::serve))
-        .route("/api/v1/plugins/org.example.calendar/subscriptions", get(subscriptions::list).post(subscriptions::change))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/export", get(interchange::export))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/device-calendars", axum::routing::post(dav::device_calendars))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/dav/", axum::routing::any(dav::serve))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/dav/{*path}", axum::routing::any(dav::serve))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/subscriptions", get(subscriptions::list).post(subscriptions::change))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(Router::new()
-            .route("/api/v1/plugins/org.example.calendar/import/preview", axum::routing::post(interchange_import::preview))
-            .route("/api/v1/plugins/org.example.calendar/import", axum::routing::post(interchange_import::commit))
+            .route("/api/v1/plugins/org.fuzzypeanut.calendar/import/preview", axum::routing::post(interchange_import::preview))
+            .route("/api/v1/plugins/org.fuzzypeanut.calendar/import", axum::routing::post(interchange_import::commit))
             .layer(DefaultBodyLimit::max(512 * 1024)))
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", axum::routing::post(readiness))

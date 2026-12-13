@@ -5,7 +5,7 @@ info:
 security:
   - scopedDelegation: []
 paths:
-  /api/v1/plugins/org.example.calendar/shares/recipients:
+  /api/v1/plugins/org.fuzzypeanut.calendar/shares/recipients:
     post:
       operationId: searchShareRecipients
       description: Find eligible recipients on a writable calendar. Requires current calendar manager or owner permission.
@@ -29,7 +29,7 @@ paths:
               schema: { $ref: '../../contracts/recipient-discovery/v1.openapi.json#/components/schemas/Page' }
         default:
           description: Versioned platform error
-  /api/v1/plugins/org.example.calendar/export:
+  /api/v1/plugins/org.fuzzypeanut.calendar/export:
     get:
       operationId: exportCalendar
       description: Download the current personal calendar or one authorized selected calendar. Requires full event detail access. Private event data and attendees of shared calendars are excluded according to effective permissions.
@@ -42,7 +42,7 @@ paths:
             text/calendar:
               schema: { type: string }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/subscriptions:
+  /api/v1/plugins/org.fuzzypeanut.calendar/subscriptions:
     get:
       operationId: listCalendarSubscriptions
       description: List the current actor's read-only feeds and sanitized refresh results. Source URLs remain private.
@@ -70,7 +70,7 @@ paths:
         '200':
           description: Subscription operation committed
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/device-calendars:
+  /api/v1/plugins/org.fuzzypeanut.calendar/device-calendars:
     post:
       operationId: checkCalDavCalendars
       description: Verify native browser permission to include selected calendars in a new CalDAV credential.
@@ -87,7 +87,7 @@ paths:
         '200':
           description: Whether every selected calendar is permitted
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/import/preview:
+  /api/v1/plugins/org.fuzzypeanut.calendar/import/preview:
     post:
       operationId: previewCalendarImport
       description: Parse one ICS file for a calendar the actor owns. Return duplicate candidates without writing any events.
@@ -125,7 +125,7 @@ paths:
                                 title: { type: string }
                             - { type: 'null' }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/import:
+  /api/v1/plugins/org.fuzzypeanut.calendar/import:
     post:
       operationId: commitCalendarImport
       description: Commit an explicit choice per file UID atomically. Replacements require the preview revision and preserve existing event privacy.
@@ -165,7 +165,7 @@ paths:
                 properties:
                   applied: { type: integer, maximum: 500 }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/preferences:
+  /api/v1/plugins/org.fuzzypeanut.calendar/preferences:
     get:
       operationId: getSchedulingPreferences
       description: Read the current actor's scheduling preferences in the delegated organization. Null indicates that the actor has never saved preferences.
@@ -199,7 +199,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SchedulingPreferences' }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/events:
+  /api/v1/plugins/org.fuzzypeanut.calendar/events:
     get:
       operationId: listEvents
       description: List overlapping owned and shared events for the delegated actor and organization. Project fields before applying search. Dates and instants use half-open ranges. Limit 2000 events, 93 dates and 94 elapsed days.
@@ -245,7 +245,7 @@ paths:
         '412': { $ref: '#/components/responses/Error' }
         '428': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/calendars:
+  /api/v1/plugins/org.fuzzypeanut.calendar/calendars:
     get:
       operationId: listCalendars
       responses:
@@ -281,7 +281,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/Calendar' }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/availability:
+  /api/v1/plugins/org.fuzzypeanut.calendar/availability:
     get:
       operationId: listBusyIntervals
       description: Bounded busy intervals visible to the actor. Carries no titles, descriptions, locations or identifiers.
@@ -309,7 +309,7 @@ paths:
                         end: { type: string, format: date-time }
                     - { $ref: '#/components/schemas/AllDay' }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/invitations:
+  /api/v1/plugins/org.fuzzypeanut.calendar/invitations:
     get:
       operationId: listInvitations
       description: List the current actor's in-app invitations. An event ID requests the organizer's current RSVP roster and email delivery availability.
@@ -360,7 +360,7 @@ paths:
                 properties:
                   response: { enum: [accepted, declined, tentative] }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/mail-scheduling:
+  /api/v1/plugins/org.fuzzypeanut.calendar/mail-scheduling:
     get:
       operationId: listPreparedMailOperations
       description: List the organizer's persisted per-recipient Mail operations and independently stored unverified email responses. Query Mail for current delivery status.
@@ -389,7 +389,7 @@ paths:
       responses:
         '200': { description: Persisted Mail scheduling requests }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/mail-replies:
+  /api/v1/plugins/org.fuzzypeanut.calendar/mail-replies:
     get:
       operationId: mailReplyCursor
       responses:
@@ -413,7 +413,7 @@ paths:
       responses:
         '200': { description: Committed cursor and number of changes }
         default: { $ref: '#/components/responses/Error' }
-  /api/v1/plugins/org.example.calendar/shares:
+  /api/v1/plugins/org.fuzzypeanut.calendar/shares:
     get:
       operationId: listCalendarGrants
       parameters:
