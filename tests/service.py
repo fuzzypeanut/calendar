@@ -39,11 +39,16 @@ def encoded(value):
     return base64.urlsafe_b64encode(value).decode().rstrip("=")
 
 
+# The application's roles are named as the deployment controller names a plugin's: <database>_m and <database>_r.
+def role_name(service, role):
+    return {"migration": "m", "runtime": "r"}[role] if service == "calendar" else role
+
+
 def prepare():
     for service, slot in (("authorization", "first"), ("calendar", "second"), ("audit", "third")):
         for role in ("migration", "runtime"):
             password = (ROOT / f"{slot}-{role}").read_text().strip()
-            write(f"{service}-{role}", f"postgresql://fp_{service}_{role}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
+            write(f"{service}-{role}", f"postgresql://fp_{service}_{role_name(service, role)}:{password}@postgres/fp_{service}?sslrootcert=/fixture/ca.crt")
     for signer in ("identity-fixture", "calendar-audit-fixture"):
         run("genpkey", "-algorithm", "ED25519", "-out", signer + ".pem")
         run("pkey", "-in", signer + ".pem", "-pubout", "-out", signer + ".pub")

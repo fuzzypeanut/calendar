@@ -39,7 +39,7 @@ compose up -d --wait postgres
 fixture prepare
 compose exec -T postgres sh -ec 'export PGUSER=postgres PGPASSWORD="$(cat /run/fp/admin-password)"
     sh /etc/fp/provision-db.sh authorization /fixture/first-migration /fixture/first-runtime >/dev/null
-    sh /etc/fp/provision-db.sh calendar /fixture/second-migration /fixture/second-runtime >/dev/null
+    sh /etc/fp/provision-db.sh calendar /fixture/second-migration /fixture/second-runtime application >/dev/null
     sh /etc/fp/provision-db.sh audit /fixture/third-migration /fixture/third-runtime >/dev/null'
 command_as_migrator() {
     local db=$1 image=$2
@@ -57,7 +57,7 @@ command_as_migrator audit "$audit" migrate
 command_as_migrator audit "$audit" workload-key admit calendar-test calendar-audit-fixture /fixture/calendar-audit-fixture.pub
 if [[ -n "${CALENDAR_UPGRADE_IMAGE:-}" ]]; then
     command_as_migrator calendar "$CALENDAR_UPGRADE_IMAGE" migrate
-    compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_migration PGPASSWORD="$(cat /fixture/second-migration)"
+    compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_m PGPASSWORD="$(cat /fixture/second-migration)"
         psql -X -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
 INSERT INTO calendar_events (organization_id, owner_id, id, details, all_day)
 VALUES ('calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','00000000-0000-0000-0000-000000000001',
@@ -142,7 +142,7 @@ SQL
         fi
         if [[ "${CALENDAR_MAIL_TEST:-0}" == 1 ]]; then fixture mail-scheduling; fi
         if [[ "${CALENDAR_MEASURE:-0}" == 1 ]]; then
-            compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_migration PGPASSWORD="$(cat /fixture/second-migration)"
+            compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_m PGPASSWORD="$(cat /fixture/second-migration)"
                 psql -X -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
 INSERT INTO calendar_events (organization_id, owner_id, id, details, all_day)
 SELECT 'calendar-test', 'bffffa2f-48e8-4113-9d7c-d0c24c34b64e', gen_random_uuid(),
@@ -154,7 +154,7 @@ CROSS JOIN LATERAL (SELECT date '2026-12-07' + (item - 1) / 50 + CASE WHEN item 
 ANALYZE calendar_events;
 SQL
             if [[ "${CALENDAR_RECURRING_LOAD:-0}" == 1 ]]; then
-                compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_migration PGPASSWORD="$(cat /fixture/second-migration)"
+                compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_m PGPASSWORD="$(cat /fixture/second-migration)"
                     psql -X -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
 INSERT INTO calendar_events (organization_id,owner_id,id,details,all_day)
 SELECT 'calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e',gen_random_uuid(),
