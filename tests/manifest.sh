@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Build a throwaway Calendar manifest from the current sources, validate it against the platform schema and check its
+# declared relations: Contacts is a required dependency (owner decision 2026-12-12), Contacts lookup and Mail
+# scheduling stay optional, and Calendar provides CalDAV through its personal route.
+set -euo pipefail
+python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+dist=${FP_TEST_DIST:-$PWD/components/calendar/dist}
+docker run --rm --network bridge -v "$PWD/components/calendar:/components/calendar:ro" \
+    -v "$PWD/components/contacts-starter:/components/contacts-starter:ro" -v "$PWD/contracts:/contracts:ro" \
+    -v "$dist:/dist:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /contracts/conformance/requirements.lock >/dev/null
+    work=$(mktemp -d)
+    printf "fixture-oci-manifest" > "$work/image"; digest=$(sha256sum "$work/image" | cut -d" " -f1); cp "$work/image" "$work/$digest"
+    python -B /components/calendar/package.py "localhost/fuzzypeanut-calendar@sha256:$digest" /dist/main.js "$work" \
+        org.example.fixture-key > "$work/manifest.json"
+    python -B - "$work/manifest.json" <<PY
+import json, sys
+from jsonschema import Draft202012Validator
+schema = json.load(open("/contracts/plugin-manifest.schema.json"))
+manifest = json.load(open(sys.argv[1]))
+manifest["integrity"]["signature"] = "A" * 86  # The publisher signs these exact bytes; the schema requires a value.
+errors = sorted(Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER).iter_errors(manifest), key=lambda e: e.path)
+for error in errors: print("SCHEMA", list(error.path), error.message[:200])
+assert not errors
+print("PASS Calendar manifest validates against the platform manifest schema")
+assert manifest["dependencies"] == [{"id": "org.example.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": False}], manifest["dependencies"]
+consumed = {c["id"]: c["optional"] for c in manifest["capabilities"]["consumed"]}
+assert consumed == {"org.example.contacts.lookup": True, "org.example.mail.scheduling": True}, consumed
+route = manifest["registrations"]["routes"][0]
+assert manifest["capabilities"]["provided"] == [{"id": manifest["id"] + ".caldav", "version": "1.0.0", "route": route["id"],
+                                                 "contract": route["contract"]}], manifest["capabilities"]["provided"]
+print("PASS Calendar requires Contacts, keeps lookup and Mail scheduling optional and provides CalDAV through its route")
+PY'

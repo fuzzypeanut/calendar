@@ -4,13 +4,16 @@
   "name": "Calendar",
   "description": "Personal scheduling with timed and all-day events.",
   "publisher": "org.example",
-  "version": "1.0.0-dev.14",
+  "version": "1.0.0-dev.15",
   "license": "Apache-2.0",
   "category": "application",
   "platform": ">=1.0.0 <2.0.0",
   "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
-  "dependencies": [],
-  "capabilities": {"provided": [], "consumed": [{
+  "dependencies": [{"id": "org.example.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": false}],
+  "capabilities": {"provided": [{
+    "id": "org.example.calendar.caldav", "version": "1.0.0", "route": "personal",
+    "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
+  }], "consumed": [{
     "id": "org.example.contacts.lookup", "range": ">=1.0.0 <2.0.0", "optional": true,
     "contract": {"path": "/contact-suggestions.openapi.json", "digest": "${contactsDigest}"}
   }, {

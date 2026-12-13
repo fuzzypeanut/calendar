@@ -52,6 +52,8 @@ def main():
     manifest["registrations"]["routes"][0]["contract"]["digest"] = stage(
         args.blobs, (SOURCE / "calendar.openapi.yaml").read_bytes()
     )
+    # CalDAV is served by the personal route, so its capability names the route's contract.
+    manifest["capabilities"]["provided"][0]["contract"]["digest"] = manifest["registrations"]["routes"][0]["contract"]["digest"]
     manifest["integrity"] = {"keyId": args.key_id}
     # The template and substitutions contain ASCII keys and values, booleans
     # and bounded integers, so this representation is canonical for these inputs.
