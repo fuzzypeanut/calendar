@@ -1,28 +1,28 @@
 {
   "schemaVersion": "1.0.0",
-  "id": "org.example.calendar",
+  "id": "org.fuzzypeanut.calendar",
   "name": "Calendar",
   "description": "Personal scheduling with timed and all-day events.",
-  "publisher": "org.example",
-  "version": "1.0.0-dev.15",
+  "publisher": "org.fuzzypeanut",
+  "version": "1.0.0-dev.16",
   "license": "Apache-2.0",
   "category": "application",
   "platform": ">=1.0.0 <2.0.0",
   "sdks": {"rust": ">=0.1.0 <0.2.0", "typescript": ">=0.1.0 <0.2.0"},
-  "dependencies": [{"id": "org.example.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": false}],
+  "dependencies": [{"id": "org.fuzzypeanut.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": false}],
   "capabilities": {"provided": [{
-    "id": "org.example.calendar.caldav", "version": "1.0.0", "route": "personal",
+    "id": "org.fuzzypeanut.calendar.caldav", "version": "1.0.0", "route": "personal",
     "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
   }], "consumed": [{
-    "id": "org.example.contacts.lookup", "range": ">=1.0.0 <2.0.0", "optional": true,
+    "id": "org.fuzzypeanut.contacts.lookup", "range": ">=1.0.0 <2.0.0", "optional": true,
     "contract": {"path": "/contact-suggestions.openapi.json", "digest": "${contactsDigest}"}
   }, {
-    "id": "org.example.mail.scheduling", "range": ">=1.0.0 <2.0.0", "optional": true,
+    "id": "org.fuzzypeanut.mail.scheduling", "range": ">=1.0.0 <2.0.0", "optional": true,
     "contract": {"path": "/mail-scheduling.openapi.json", "digest": "${mailSchedulingDigest}"}
   }]},
   "permissions": {
-    "definitions": [{"id": "org.example.calendar.personal", "description": "View and manage your personal events in this organization"}],
-    "requests": [{"id": "org.example.calendar.personal", "optional": false}]
+    "definitions": [{"id": "org.fuzzypeanut.calendar.personal", "description": "View and manage your personal events in this organization"}],
+    "requests": [{"id": "org.fuzzypeanut.calendar.personal", "optional": false}]
   },
   "services": [{
     "id": "api",
@@ -45,8 +45,8 @@
   },
   "registrations": {
     "routes": [{
-      "id": "personal", "prefix": "/api/v1/plugins/org.example.calendar",
-      "service": "api", "methods": ["GET", "POST"], "permission": "org.example.calendar.personal",
+      "id": "personal", "prefix": "/api/v1/plugins/org.fuzzypeanut.calendar",
+      "service": "api", "methods": ["GET", "POST"], "permission": "org.fuzzypeanut.calendar.personal",
       "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
     }],
     "resourceTypes": []

@@ -7,8 +7,8 @@ import { chromium } from 'playwright-core'
 const origin=process.env.CALENDAR_MAIL_FIXTURE_ORIGIN
 const org=process.env.CALENDAR_MAIL_FIXTURE_ORGANIZATION
 assert.ok(origin && org, 'Supply the isolated Shell origin and test organization')
-const calendar='/api/v1/plugins/org.example.calendar'
-const mail='/api/v1/plugins/org.example.mail'
+const calendar='/api/v1/plugins/org.fuzzypeanut.calendar'
+const mail='/api/v1/plugins/org.fuzzypeanut.mail'
 const headers={'X-FP-Organization':org,Origin:origin}
 const args=['--no-sandbox']
 if (process.env.CALENDAR_MAIL_FIXTURE_ADDRESS) {
@@ -31,7 +31,7 @@ async function eventually(check) {
     for (let i=0;i<45;i++) { if (await check()) return; await new Promise(r=>setTimeout(r,1000)) }
     throw new Error('Timed out waiting on the real mailbox and Mail status')
 }
-const view=plugin=>origin+'/apps/'+org+'/org.example.'+plugin
+const view=plugin=>origin+'/apps/'+org+'/org.fuzzypeanut.'+plugin
 try {
     if (process.argv[2]==='send') {
         const page=await alice.newPage()

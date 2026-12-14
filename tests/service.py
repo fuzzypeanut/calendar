@@ -19,7 +19,7 @@ ROOT = Path("/fixture")
 ORG = "calendar-test"
 ACTOR = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
 OTHER = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
-PLUGIN = "org.example.calendar"
+PLUGIN = "org.fuzzypeanut.calendar"
 ACTION = PLUGIN + ".personal"
 PATH = f"https://client:8080/api/v1/plugins/{PLUGIN}/events"
 RANGE = "?start=2026-12-07T00:00:00Z&end=2026-12-14T00:00:00Z&startDate=2026-12-07&endDate=2026-12-14"

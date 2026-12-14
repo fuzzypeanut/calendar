@@ -7,9 +7,9 @@ const origin = process.env.CALENDAR_APP_ORIGIN
 const admin = process.env.CALENDAR_ADMIN_ORIGIN
 const organization = process.env.CALENDAR_ORGANIZATION
 assert.ok(origin && admin && organization, 'Supply the isolated Calendar Shell origins and organization')
-const route = '/api/v1/plugins/org.example.calendar/events'
+const route = '/api/v1/plugins/org.fuzzypeanut.calendar/events'
 const query = '?start=2026-12-07T00:00:00Z&end=2026-12-14T00:00:00Z&startDate=2026-12-07&endDate=2026-12-14'
-const app = '/apps/' + encodeURIComponent(organization) + '/org.example.calendar'
+const app = '/apps/' + encodeURIComponent(organization) + '/org.fuzzypeanut.calendar'
 const login = process.env.CALENDAR_FIXTURE_LOGIN ?? 'calendar-fixture-user'
 const password = 'Calendar fixture ' + randomUUID()
 const phase = process.argv[2]
@@ -94,7 +94,7 @@ try {
     await createAndEdit()
     console.log('PASS existing live Identity session in isolated organization, empty initial range and signed Calendar create/update')
   } else if (phase === 'increment-two') {
-    const prefix = '/api/v1/plugins/org.example.calendar'
+    const prefix = '/api/v1/plugins/org.fuzzypeanut.calendar'
     const headers = { 'X-FP-Organization': organization, Origin: origin }
     async function write(path, data, revision) {
       const response = await context.request.post(origin + prefix + path, {
@@ -144,7 +144,7 @@ try {
     const recipient = await browser.newContext({
       ignoreHTTPSErrors: true, timezoneId: 'UTC', storageState: '/state/member-session.json'
     })
-    const prefix = origin + '/api/v1/plugins/org.example.calendar'
+    const prefix = origin + '/api/v1/plugins/org.fuzzypeanut.calendar'
     const headers = { 'X-FP-Organization': organization }
     const invitations = async () => {
       const response = await recipient.request.get(prefix + '/invitations', { headers })

@@ -220,7 +220,7 @@
     exportError = ''
     try {
       const query = exportCalendar ? '?' + new URLSearchParams({calendarId:exportCalendar}) : ''
-      const response = await fetch('/api/v1/plugins/org.example.calendar/export' + query, {
+      const response = await fetch('/api/v1/plugins/org.fuzzypeanut.calendar/export' + query, {
         headers:{'X-FP-Organization': context.organization}, credentials:'same-origin',
         redirect:'error', cache:'no-store', signal:context.signal
       })

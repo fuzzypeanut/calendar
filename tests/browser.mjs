@@ -18,7 +18,7 @@ const receivedIcs = ['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VEVENT','UID:'+recei
 const responses = []
 const retries = []
 const server = createServer(async (request, response) => {
-  if (request.url?.startsWith('/api/v1/plugins/org.example.mail/scheduling/')) {
+  if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.mail/scheduling/')) {
     const path = request.url.split('/scheduling/')[1]
     const payload = path === 'senders' ? {items:[{accountId:mailAccount,address:'organizer@example.test',displayName:'Organizer'}]}
       : {submission:{status:path.startsWith('message/resubmit')?'queued':'unknown',errorCode:null}}
@@ -30,8 +30,8 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify(payload))
     return
   }
-  if (request.url?.startsWith('/api/v1/plugins/org.example.mail/')) {
-    const path = new URL(request.url,'http://fixture').pathname.split('org.example.mail')[1]
+  if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.mail/')) {
+    const path = new URL(request.url,'http://fixture').pathname.split('org.fuzzypeanut.mail')[1]
     const payload = path === '/messages' ? {items:[{id:receivedMessage,subject:'Received fixture'}]}
       : path === '/message' ? {body:{invitation:{method:'REQUEST',uid:receivedUid,summary:'Received fixture',
           organizer:'other@example.test',attendees:[{address:'organizer@example.test'}]}},
@@ -46,7 +46,7 @@ const server = createServer(async (request, response) => {
     response.writeHead(path === '/invitation/respond' ? 202 : 200,{'Content-Type':'application/json'}).end(JSON.stringify(payload))
     return
   }
-  if (request.url?.startsWith('/api/v1/plugins/org.example.contacts/suggestions?')) {
+  if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.contacts/suggestions?')) {
     assert.equal(request.headers['x-fp-organization'], 'test')
     response.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({
       items:[{name:'Frank Fixture',email:'frank@example.test'}]
@@ -76,8 +76,8 @@ const server = createServer(async (request, response) => {
         else delete bindings[id]
         for (const listener of subscribers) listener({...bindings})
       }
-      window.setContactsBinding = enabled => setBinding('org.example.contacts.lookup', enabled)
-      window.setMailBinding = () => setBinding('org.example.mail.scheduling', true)
+      window.setContactsBinding = enabled => setBinding('org.fuzzypeanut.contacts.lookup', enabled)
+      window.setMailBinding = () => setBinding('org.fuzzypeanut.mail.scheduling', true)
       await mount(document.querySelector('main'), {
         organization: 'test', signal: controller.signal,
         subscribeOptionalCapabilities(listener) {

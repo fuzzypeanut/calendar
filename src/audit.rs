@@ -86,7 +86,7 @@ impl Delivery {
 
     async fn send(&self, change: &Change) -> Result<()> {
         let action = format!(
-            "org.example.calendar.{}.{}",
+            "org.fuzzypeanut.calendar.{}.{}",
             change.resource_kind, change.operation
         );
         let now = Utc::now().timestamp();
