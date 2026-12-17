@@ -8,6 +8,8 @@ export type Context = {
   signal: AbortSignal
   user?: Readonly<{actorId: string}>
   subscribeOptionalCapabilities?(listener: (bindings: Readonly<Record<string, string>>) => void): () => void
+  /** A one-shot contextual action the member chose (PRD 0042); its values are untrusted input. */
+  action?: Readonly<{handler: string; values: Readonly<Record<string, unknown>>}>
   request<T>(path: string, options?: RequestInit): Promise<T>
 }
 
