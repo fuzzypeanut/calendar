@@ -11,6 +11,8 @@
 
   let {context,calendars}: {context:Context;calendars:Calendar[]}=$props()
   let enabled=$state(false)
+  // PRD 0041: an installation whose identity provider is not fp_auth issues no device passwords.
+  let unsupported=$state(false)
   let open=$state(false)
   let busy=$state(false)
   let error=$state('')
@@ -72,8 +74,11 @@
     return id==='personal'?'Personal':calendars.find(calendar=>calendar.id===id)?.name??'Previously selected calendar'
   }
   onMount(() => {
-    void request<{caldav?:boolean;local?:boolean}>('/api/v1/auth/methods')
-      .then(methods=>enabled=methods.caldav===true&&methods.local===true).catch(()=>{})
+    void request<{caldav?:boolean;local?:boolean;deviceCredentials?:boolean}>('/api/v1/auth/methods')
+      .then(methods=>{
+        enabled=methods.caldav===true&&methods.local===true
+        unsupported=methods.caldav===true&&methods.deviceCredentials===false
+      }).catch(()=>{})
   })
 </script>
 
@@ -123,6 +128,8 @@
       </form>
     {/if}
   </Dialog>
+{:else if unsupported}
+  <Status kind="info">Connected devices are unavailable: this installation's identity provider does not issue device passwords.</Status>
 {/if}
 
 <style>
