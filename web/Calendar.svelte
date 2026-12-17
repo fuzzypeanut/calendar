@@ -377,6 +377,21 @@
     open = true
   }
 
+  // PRD 0042: Create meeting, contributed to the Contacts contact view. The Shell hands over only the contact's
+  // email address and name, untrusted like typed input; they only pre-fill the new-event composer, and nothing is saved
+  // until the member chooses Save.
+  onMount(() => {
+    const action = context.action
+    if (action?.handler !== 'create-meeting') return
+    const text = (value: unknown, limit: number) => typeof value === 'string' ? value.trim().slice(0, limit) : ''
+    const email = text(action.values.email, 254)
+    const name = text(action.values.displayName, 200)
+    create(today)
+    draft.title = name ? 'Meeting with ' + name : ''
+    if (/^[^\s@]+@[^\s@]+$/.test(email)) draft.attendees = [{ email, role: 'required' }]
+    expanded = true
+  })
+
   function edit(event: Event) {
     if (event.editable === false) {
       viewing = event

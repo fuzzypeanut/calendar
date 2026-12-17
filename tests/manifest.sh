@@ -32,4 +32,10 @@ route = manifest["registrations"]["routes"][0]
 assert manifest["capabilities"]["provided"] == [{"id": manifest["id"] + ".caldav", "version": "1.0.0", "route": route["id"],
                                                  "contract": route["contract"]}], manifest["capabilities"]["provided"]
 print("PASS Calendar requires Contacts, keeps lookup and Mail scheduling optional and provides CalDAV through its route")
+# PRD 0042: Create meeting is a contribution to the Contacts point, authorized by the Calendar route permission. It
+# adds no dependency or capability edge.
+assert manifest["registrations"]["contributions"] == [{"id": "create-meeting",
+    "point": "org.fuzzypeanut.contacts.contact-actions", "version": "1.0.0", "handler": "create-meeting",
+    "label": "Create meeting", "order": 100, "permission": route["permission"], "context": ["email", "displayName"]}]
+print("PASS Calendar contributes Create meeting to contacts contact-actions 1.0.0 with email and displayName only")
 PY'

@@ -4,7 +4,7 @@
   "name": "Calendar",
   "description": "Personal scheduling with timed and all-day events.",
   "publisher": "org.fuzzypeanut",
-  "version": "1.0.0-dev.16",
+  "version": "1.0.0-dev.17",
   "license": "Apache-2.0",
   "category": "application",
   "platform": ">=1.0.0 <2.0.0",
@@ -49,7 +49,12 @@
       "service": "api", "methods": ["GET", "POST"], "permission": "org.fuzzypeanut.calendar.personal",
       "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
     }],
-    "resourceTypes": []
+    "resourceTypes": [],
+    "contributions": [{
+      "id": "create-meeting", "point": "org.fuzzypeanut.contacts.contact-actions", "version": "1.0.0",
+      "handler": "create-meeting", "label": "Create meeting", "order": 100,
+      "permission": "org.fuzzypeanut.calendar.personal", "context": ["email", "displayName"]
+    }]
   },
   "events": {"published": [], "subscribed": []},
   "upgrade": {"from": ">=1.0.0-dev.1 <2.0.0", "strategy": "compatible"},
