@@ -2,30 +2,38 @@
 
 Calendar is a Svelte workspace mounted through the versioned Shell contribution API. The separately built Rust service owns personal events in its PostgreSQL database.
 
+This is a native application of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/calendar` of the platform repository with its history (PRD 0052, step 4) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) (application option), keeping its existing source layout. During the transition the platform repository still builds and installs its own copy, so a change to Calendar lands in both repositories in the same form. The platform switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
+
 The first development slice includes day, week, month and agenda views, a mini-calendar, keyboard-editable event forms, quick creation, and pointer scheduling. The browser displays timed events in the browser's timezone. The editor retains each timed event's IANA zone and the selected occurrence of ambiguous fall-back times. Spring-forward gaps are rejected. All-day events use an exclusive end date.
 
-## Build and component checks
+## Develop and test
 
-Run from the repository root with uniquely named local image tags.
+You need Docker (with Compose), bash, git and tar. Everything else runs in pinned containers.
 
-```sh
-docker build -f components/calendar/Dockerfile -t fp-calendar-api:dec07-local .
-docker build --target artifact -f components/calendar/Web.Dockerfile -t fp-calendar-web:dec07-local .
-docker build --target browser -f components/calendar/Web.Dockerfile -t fp-calendar-browser:dec07-final .
-bash components/calendar/tests/run-storage.sh
+```bash
+docker build -t fp-calendar:dev .                                           # backend: static musl binary in a scratch image
+docker build --target artifact -f Web.Dockerfile -t fp-calendar-web:dev .   # frontend: /dist/main.js in a scratch image
+bash tests/compat.sh                 # unit, storage, manifest, service and browser suites against the pinned platform
+bash tests/compat.sh pinned service  # or one suite: service (unit, storage, manifest, service) or browser
+bash tests/compat.sh latest          # the same against the latest platform
+bash tools/licenses.sh               # license policy; regenerates THIRD_PARTY_LICENSES.md
 ```
 
-The browser target exercises the actual mount module with a test-only request fixture. The storage test initializes a network-disabled PostgreSQL database on tmpfs. It checks the actual migration, scoped range overlap and exclusive all-day end dates. Both are component checks. See the [signed Compose and Restricted K3s evidence](../../docs/verification-calendar.md) for the live Shell verification and measured API workload.
+The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from the platform repository at the exact commit pinned in [compat/suite.json](compat/suite.json), until they are published at the beta (PRD 0052 D-3). `tests/compat.sh` fails if the three pins differ. CI builds both images on AMD64 and ARM64 with an image-contents check, runs the license policy, DCO and public-history checks, and runs the service and browser suites against the pinned platform on both architectures on every pull request, and against the latest platform weekly. Every compatibility bug becomes a regression test under `tests/compat/` here and in each other repository involved.
+
+The browser target exercises the actual mount module with a test-only request fixture. The storage test initializes a network-disabled PostgreSQL database on tmpfs. It checks the actual migration, scoped range overlap and exclusive all-day end dates. Both are component checks. See the [signed Compose and Restricted K3s evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/verification-calendar.md) for the live Shell verification and measured API workload.
+
+Calendar requires Contacts, which no suite here runs: the manifest check takes the Contacts lookup contract from the pinned platform checkout, and the service and browser suites use fixtures for Contacts and Mail. The signed suites (`tests/signed-browser.mjs` and `tests/mail-signed.mjs`, which need the signed platform with real Contacts and Mail) still run from the platform repository's `components/calendar` until Calendar installs from its own releases (PRD 0052 R-6).
 
 ## Integration
 
 The [API](calendar.openapi.yaml) is called through the Shell-owned gateway route. The backend requires mutual TLS, validates the exact delegation through Authorization, then scopes database access by organization and actor. PostgreSQL verifies the server certificate. Run the `migrate` subcommand with the controller-provided migration credential at `FP_DATABASE_URL_FILE`. The runtime uses the controller's separate database credential and workload files under `/run/fp/workload`. Bind `application.json` to the installed `organization` and configure `audit.origin`, `audit.issuer` and `audit.key` with the operator-approved write-only Audit workload credential. Supply the key as base64url-encoded Ed25519 PKCS#8 in the protected runtime configuration. Keep the Audit issuer stable for retries across workload restarts and rotations. Audit verifies the signing key through its own admission authority. Grant only the private Audit destination in the applicable deployment policy.
 
-The [manifest template](manifest.template.json) is input to package staging. It declares Contacts as a required dependency, so the Registry installs Calendar only where Contacts is active, and provides `org.fuzzypeanut.calendar.caldav` through the personal route ([DAV capability 1.0](../../contracts/capabilities/dav-v1.md)). `tests/manifest.sh` checks both. Run `package.py IMAGE MAIN_JS BLOBS KEY_ID` in the build container to stage the frontend and API artifacts and emit the exact canonical unsigned manifest to stdout. The OCI manifest or index must already be staged. The authorized publisher signs those bytes and adds the detached signature to the manifest. The template uses the development publisher namespace and must be paired with authorized Calendar-specific trust. Use the same package contract on Compose and Helm. Each target requires independent verification.
+The [manifest template](manifest.template.json) is input to package staging. It declares Contacts as a required dependency, so the Registry installs Calendar only where Contacts is active, and provides `org.fuzzypeanut.calendar.caldav` through the personal route ([DAV capability 1.0](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/capabilities/dav-v1.md)). `tests/manifest.sh` checks both. Run `package.py IMAGE MAIN_JS BLOBS KEY_ID --contacts-contract CONTACT_SUGGESTIONS_CONTRACT` (the platform's `components/contacts-starter/contact-suggestions.openapi.json` at the pinned commit) in the build container to stage the frontend and API artifacts and emit the exact canonical unsigned manifest to stdout. The OCI manifest or index must already be staged. The authorized publisher signs those bytes and adds the detached signature to the manifest. The template uses the development publisher namespace and must be paired with authorized Calendar-specific trust. Use the same package contract on Compose and Helm. Each target requires independent verification.
 
 Mutation request IDs and revision checks execute in the same transaction as the event write. Calendar records actor, organization, event identifier, operation and revision in its app-owned change journal. The same transaction queues a stable audit event ID. A delivery worker sends metadata-only records to the platform Audit endpoint, retries after outages and marks successful delivery after the ledger acknowledges the event. Event titles, descriptions and locations stay in Calendar storage. The range API rejects dense requests instead of returning a partial schedule.
 
-The private owner-dev installation and production release remain separate gates. Multi-calendar, recurrence, collaboration and interchange are tracked in the [approved PRD](../../prds/Done/0012-calendar-proposal.md).
+The private owner-dev installation and production release remain separate gates. Multi-calendar, recurrence, collaboration and interchange are tracked in the [approved PRD](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Done/0012-calendar-proposal.md).
 
 ## Increment 2 development
 

@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
+# Disposable Calendar service suite: the real Authorization and Audit services, PostgreSQL provisioned the way
+# the platform deploys it, and clearly identified test fixtures. Run it through tests/compat.sh, which fetches the
+# platform pinned in compat/suite.json (FP_PLATFORM_DIR) and builds the images.
 set -euo pipefail
+cd "$(dirname "$0")/.."
+platform=$(cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to a platform checkout, or run bash tests/compat.sh}" && pwd)
 : "${CALENDAR_IMAGE:?Set CALENDAR_IMAGE to the qualified Calendar backend image}"
-root=$(mktemp -d /tmp/fp-calendar-service.XXXXXXXX)
+root=$(mktemp -d "${TMPDIR:-/tmp}/fp-calendar-service.XXXXXXXX")
 project="fp-calendar-$(basename "$root" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 export FP_SECRETS_DIR="$root"
 postgres=postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-authorization=${CALENDAR_AUTHORIZATION_IMAGE:-fuzzypeanut-authorization:controlled-0004}
-audit=${CALENDAR_AUDIT_IMAGE:-fuzzypeanut-audit:controlled-0004}
+authorization=${CALENDAR_AUTHORIZATION_IMAGE:?Set CALENDAR_AUTHORIZATION_IMAGE, or run bash tests/compat.sh}
+audit=${CALENDAR_AUDIT_IMAGE:?Set CALENDAR_AUDIT_IMAGE, or run bash tests/compat.sh}
 network="${project}_postgres"
-compose_args=(-p "$project" -f components/deploy/compose.yaml -f components/deploy/tests/compose.test.yaml)
+compose_args=(-p "$project" -f "$platform/components/deploy/compose.yaml" -f "$platform/components/deploy/tests/compose.test.yaml")
 if [[ -n "${CALENDAR_TEST_SUBNET:-}" ]]; then
     [[ "$CALENDAR_TEST_SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]]
     cat >"$root/network.yaml" <<YAML
@@ -29,11 +34,11 @@ cleanup() {
     rmdir "$root"
 }
 trap cleanup EXIT
-docker run --rm --network none -v "$root:/fixtures" -v "$PWD/components/deploy/tests:/tests:ro" \
+docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/deploy/tests:/tests:ro" \
     --entrypoint sh "$postgres" /tests/make-fixtures.sh
 fixture() {
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" \
-        -v "$PWD/components/calendar/tests:/tests:ro" "$python" python -B /tests/service.py "$@"
+        -v "$PWD/tests:/tests:ro" "$python" python -B /tests/service.py "$@"
 }
 compose up -d --wait postgres
 fixture prepare
@@ -66,8 +71,9 @@ VALUES ('calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','00000000-0000-00
 SQL
 fi
 command_as_migrator calendar "$CALENDAR_IMAGE" migrate
-source components/deploy/tests/sharing-identity-stub.sh
-start_sharing_identity "$root" "$project" "$network" "$postgres" "$python"
+source "$platform/components/deploy/tests/sharing-identity-stub.sh"
+# The stub mounts its script relative to the working directory, so start it from the platform checkout.
+(cd "$platform" && start_sharing_identity "$root" "$project" "$network" "$postgres" "$python")
 docker run -d --name "$project-authorization" --network "$network" --network-alias fp-client \
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
@@ -84,7 +90,7 @@ if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then
     feed_ip=$(docker inspect "$project-authorization" --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}")
     fixture subscription-setup "$feed_ip"
     docker run -d --name "$project-feed" --network "container:$project-authorization" \
-        --user 999:999 -v "$root/client:/fixture:ro" -v "$PWD/components/calendar/tests:/tests:ro" "$python" \
+        --user 999:999 -v "$root/client:/fixture:ro" -v "$PWD/tests:/tests:ro" "$python" \
         python -B /tests/subscription_fixture.py >/dev/null
     egress=(-v "$root/client/subscription-policy.json:/run/fp/application/egress/calendar-subscriptions.json:ro")
 fi

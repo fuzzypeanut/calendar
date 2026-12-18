@@ -1,0 +1,25 @@
+# Calendar: agent and contributor instructions
+
+Calendar is a FuzzyPeanut native application: a Rust service that owns personal and shared events, calendars,
+invitations, subscriptions and CalDAV access in its PostgreSQL database, and a Svelte 5 module mounted by the
+Shell. It requires Contacts (a required manifest dependency). The core platform (Identity, Authorization,
+Audit, Registry, Gateway, Shell, the SDKs and the design system) lives in the
+[platform repository](https://github.com/fuzzypeanut/fuzzypeanut). Read the platform's AGENTS.md,
+SPECIFICATION.md and docs/security.md before changing behavior. They bind this repository too.
+
+- Never weaken a security property to make a test pass: Authorization checks on every request, organization
+  and actor scoping, revision checks in the write transaction, metadata-only append-only audit, pinned
+  subscription egress without redirects or proxies, CalDAV credentials limited to selected calendars, the
+  Shell CSP.
+- Public contracts and data ownership do not change in this repository without the matching platform
+  change. No platform source is copied in: the SDK and design system are pinned to the platform commit in
+  `compat/suite.json`, and `tests/compat.sh` fetches that platform for the tests.
+- Until the platform's `components/calendar` is removed (PRD 0052 R-7), land every change here and there in
+  the same form.
+- Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
+- Everything runs in pinned containers: `docker build .`, `docker build -f Web.Dockerfile .`,
+  `bash tests/compat.sh`, `bash tools/licenses.sh`. Never claim a check passed that you did not run.
+- Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
+  other repository involved (`compat/README.md`).
+- Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit
+  secrets, keys, real deployment state or private addresses.
