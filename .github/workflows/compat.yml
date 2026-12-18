@@ -1,0 +1,33 @@
+# Platform compatibility (compat/README.md): Calendar's unit tests, storage check, signed manifest and service
+# suite against Authorization, Audit, the PostgreSQL deployment, the SDK and the Contacts lookup contract of the
+# platform pinned in compat/suite.json, and its browser suite with that platform's design system, on every change
+# on AMD64 and ARM64, and weekly (or on demand) against the latest platform.
+name: Compatibility
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compat:
+    name: ${{ matrix.suite }} (${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || 'pinned' }}, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [service, browser]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Compatibility suite
+        env:
+          MODE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'latest' || 'pinned' }}
+          SUITE: ${{ matrix.suite }}
+        run: bash tests/compat.sh "$MODE" "$SUITE"
