@@ -132,6 +132,6 @@ done
 echo "PASS $count compatibility regression tests"
 
 echo
-echo "NOT RUN installation of a released Calendar by a released platform (Registry admission with its required"
-echo "        Contacts dependency, controller reconcile): neither has published a release yet (PRD 0040, PRD 0052 R-5 and R-6)."
+echo "NOT RUN here: installation through the Registry (admission with the required Contacts dependency, controller"
+echo "        reconcile). The Release workflow's install job does it with the dry-run release on the pinned platform."
 printf '\nCompatibility checks (%s) passed against platform %s (%s).\n' "$suites" "$commit" "$mode"

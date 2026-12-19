@@ -19,6 +19,10 @@ SPECIFICATION.md and docs/security.md before changing behavior. They bind this r
 - Migrations are forward-only and run with the migration role; the runtime role cannot change the schema.
 - Everything runs in pinned containers: `docker build .`, `docker build -f Web.Dockerfile .`,
   `bash tests/compat.sh`, `bash tools/licenses.sh`. Never claim a check passed that you did not run.
+- Releases: every step is in `tools/release.sh`, run by `.github/workflows/release.yml` as a dry run with
+  test-only keys on every change, including the `install` jobs (`tests/install.sh`) that install the result on
+  the pinned platform. Nothing is published before the official beta; README "Releasing", skill `release`.
+  Add a Trivy exception only with owner approval and an `exp:` date.
 - Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
   other repository involved (`compat/README.md`).
 - Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit

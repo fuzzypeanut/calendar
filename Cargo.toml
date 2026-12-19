@@ -23,7 +23,7 @@ serde_json = "=1.0.149"
 sha2 = "=0.10.9"
 # The FuzzyPeanut Rust SDK is not yet on crates.io (PRD 0052 D-3). Pin an exact commit of the public
 # platform repository; it must equal the platform commit in compat/suite.json.
-fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "6bb209cea7cf9bda5ffd7b0c6b9c889cd7175588" }
+fuzzypeanut-sdk = { git = "https://github.com/fuzzypeanut/fuzzypeanut", rev = "1cddcf95062e730f78f2f335af845c3700c6186f" }
 sqlx = { version = "=0.8.6", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "json", "chrono", "uuid", "migrate", "macros"] }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "signal", "time"] }
 uuid = { version = "=1.21.0", features = ["serde", "v4"] }
