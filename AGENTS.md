@@ -22,7 +22,8 @@ SPECIFICATION.md and docs/security.md before changing behavior. They bind this r
 - Releases: every step is in `tools/release.sh`, run by `.github/workflows/release.yml` as a dry run with
   test-only keys on every change, including the `install` jobs (`tests/install.sh`) that install the result on
   the pinned platform. Nothing is published before the official beta; README "Releasing", skill `release`.
-  Add a Trivy exception only with owner approval and an `exp:` date.
+  Add a Trivy exception only with owner approval and an `exp:` date. The binary is built with `cargo auditable`, so
+  it embeds its dependency list for scanning; the release fails if Trivy sees no Rust packages.
 - Every compatibility bug becomes a regression test under `tests/compat/`, and its counterpart in each
   other repository involved (`compat/README.md`).
 - Sign off every commit (`git commit -s`). Apache-2.0; keep `THIRD_PARTY_LICENSES.md` current. Never commit
