@@ -55,15 +55,16 @@ const failures = []
 try {
   const context = await browser.newContext({ignoreHTTPSErrors: true, viewport: {width: 1440, height: 900},
     reducedMotion: 'reduce', storageState: '/state/session.json'})
-  const call = async (method, path, data, expected = [200]) => {
+  const call = async (method, path, data, expected = [200], key = randomUUID()) => {
     const headers = {'X-FP-Organization': organization, Origin: origin}
-    if (method !== 'GET') headers['Idempotency-Key'] = randomUUID()
+    if (method !== 'GET') headers['Idempotency-Key'] = key
     const response = await context.request.fetch(`${origin}/api/v1/plugins/${plugin.pluginId}${path}`, {method, data, headers})
     assert.ok(expected.includes(response.status()), `${method} ${path}: ${response.status()} ${await response.text()}`)
     return response.json()
   }
   const kept = {id: randomUUID(), name: 'Kept across the reinstall', color: '#23716c'}
-  await call('POST', '/calendars', kept, [200, 201])
+  // Calendar takes the new calendar's ID as its Idempotency-Key.
+  await call('POST', '/calendars', kept, [200, 201], kept.id)
   assert.ok((await call('GET', '/calendars')).some(item => item.id === kept.id))
   pass('the platform-built Calendar stored a calendar through the Gateway')
 
