@@ -143,8 +143,15 @@
     try {
       acknowledged = new Set(JSON.parse(localStorage.getItem(preferenceKey + '.dismissed') ?? '[]'))
     } catch { /* Calendar remains usable with browser storage disabled. */ }
-    const timer = setInterval(() => now = new Date(), 30000)
-    return () => clearInterval(timer)
+    // Reminders fall due on whole minutes, so the clock ticks on each minute boundary (rescheduled from the
+    // current time, so a timer that fires early or late corrects itself).
+    let timer: ReturnType<typeof setTimeout>
+    const tick = () => {
+      now = new Date()
+      timer = setTimeout(tick, 60000 - Date.now() % 60000)
+    }
+    timer = setTimeout(tick, 60000 - Date.now() % 60000)
+    return () => clearTimeout(timer)
   })
 
   $effect(() => {
