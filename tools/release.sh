@@ -123,7 +123,7 @@ image() {
     volume "$out" ro
     local crates
     crates=$(py -c 'import json, sys
-print(sum(len(r.get("Packages") or []) for r in json.load(open(sys.argv[1])).get("Results", []) if r.get("Type") == "rust-binary"))' \
+print(sum(len(r.get("Packages") or []) for r in json.load(open(sys.argv[1])).get("Results", []) if r.get("Type") == "rustbinary"))' \
         "$out/$arch.vulnerabilities.json")
     ((crates > 0)) || fail "Trivy found no Rust packages in linux/$arch"
     say "Trivy scanned $crates Rust packages in linux/$arch"
