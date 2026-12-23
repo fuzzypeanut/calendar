@@ -2,10 +2,10 @@
 # Release logic, shared by the real release (.github/workflows/release.yml, a v* tag) and its CI dry-run, so both
 # run the same steps. Formats and trust follow the platform: PRD 0040 (a two-platform OCI index by digest with SBOM
 # and provenance attestations, notice and Trivy referrers) and PRD 0031 (a signed source index that operators add as
-# a source). Everything runs in pinned containers; the host needs Docker with buildx, bash and git.
+# a source). Everything runs in pinned containers; the host needs Docker with buildx, bash, git and jq.
 # Adapted from the plugin template (plugin-template-rust) for Calendar: the manifest is manifest.template.json, the
 # module is Web.Dockerfile's artifact target, and the Contacts lookup contract Calendar consumes comes from the
-# platform commit pinned in compat/suite.json.
+# standalone Contacts commit pinned in compat/suite.json.
 #
 #   image ARCH OUT
 #       Build the backend image for linux/ARCH as an OCI archive with BuildKit SBOM and provenance, its license
@@ -40,7 +40,6 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 repo=$PWD
 manifest=manifest.template.json
 image_repository=ghcr.io/fuzzypeanut/calendar
-contacts_contract=components/contacts-starter/contact-suggestions.openapi.json
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 # ORAS 1.4.0, Distribution registry 3 and Trivy, the digests the platform's release workflow uses.
 oras_image=ghcr.io/oras-project/oras@sha256:5fabb4e523de1781443c227fca62782a51aeacd044413c07f54dc64935d7f013
@@ -70,7 +69,6 @@ oras() {
         "${mounts[@]}" -w "$PWD" "$oras_image" "$@"
 }
 plain() { [[ "${FP_PLAIN_HTTP:-0}" != 1 ]] || printf '%s\n' "$1"; }
-suite() { sed -n "s/.*\"$1\": \"\([^\"]*\)\".*/\1/p" compat/suite.json | head -1; }
 
 # Every Trivy exception needs an exp: date that has not passed (Trivy stops ignoring it on that date).
 exceptions() {
@@ -222,15 +220,7 @@ stage() {
     docker image rm "fp-release-web:$$" >/dev/null
     frontend=(--frontend "$out/main.js")
 
-    # Calendar consumes the Contacts lookup contract, which the package carries; it is the platform's file at the
-    # commit pinned in compat/suite.json (as tests/manifest.sh uses), until Contacts publishes it (PRD 0052 R-6).
-    local platform_dir
-    platform_dir=$(mktemp -d)
-    git -C "$platform_dir" init -q
-    git -C "$platform_dir" remote add origin "$(suite repository)"
-    git -C "$platform_dir" fetch -q --depth 1 --filter=blob:none origin "$(suite commit)"
-    git -C "$platform_dir" show "FETCH_HEAD:$contacts_contract" >"$out/contact-suggestions.openapi.json"
-    rm -rf "$platform_dir"
+    bash tools/contacts-contract.sh >"$out/contact-suggestions.openapi.json"
 
     say "Signing and verifying the package"
     py tools/package.py package --image "$repository@$digest" "${frontend[@]}" --version "$version" \

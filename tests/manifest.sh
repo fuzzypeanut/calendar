@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
 # Build a throwaway Calendar manifest from the current sources, validate it against the platform schema and check its
 # declared relations: Contacts is a required dependency (owner decision 2026-12-12), Contacts lookup and Mail
-# scheduling stay optional, and Calendar provides CalDAV through its personal route. The schema and the Contacts
-# lookup contract come from the platform checkout (FP_PLATFORM_DIR) that tests/compat.sh fetches.
+# scheduling stay optional, and Calendar provides CalDAV through its personal route. The schema comes from the platform. The Contacts
+# lookup contract comes from the same standalone pin as the release package.
 set -euo pipefail
 python=python@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 cd "$(dirname "$0")/.."
 platform=$(cd "${FP_PLATFORM_DIR:?Set FP_PLATFORM_DIR to a platform checkout, or run bash tests/compat.sh}" && pwd)
 dist=${FP_TEST_DIST:?Set FP_TEST_DIST to the built module}
+contract=$(mktemp)
+trap 'rm -f -- "$contract"' EXIT
+bash tools/contacts-contract.sh >"$contract"
 docker run --rm --network bridge -v "$PWD:/components/calendar:ro" \
-    -v "$platform/components/contacts-starter:/components/contacts-starter:ro" -v "$platform/contracts:/contracts:ro" \
+    -v "$contract:/lookup.json:ro" -v "$platform/contracts:/contracts:ro" \
     -v "$dist:/dist:ro" "$python" sh -ec '
     pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /components/calendar/tests/manifest-requirements.lock >/dev/null
     work=$(mktemp -d)
     printf "fixture-oci-manifest" > "$work/image"; digest=$(sha256sum "$work/image" | cut -d" " -f1); cp "$work/image" "$work/$digest"
     python -B /components/calendar/package.py "localhost/fuzzypeanut-calendar@sha256:$digest" /dist/main.js "$work" \
-        org.fuzzypeanut.fixture-key > "$work/manifest.json"
+        org.fuzzypeanut.fixture-key --contacts-contract /lookup.json > "$work/manifest.json"
     python -B - "$work/manifest.json" <<PY
 import json, sys
 from jsonschema import Draft202012Validator

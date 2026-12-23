@@ -3,5 +3,12 @@
     "repository": "https://github.com/fuzzypeanut/fuzzypeanut",
     "commit": "1cddcf95062e730f78f2f335af845c3700c6186f"
   },
-  "components": []
+  "components": [
+    {
+      "id": "org.fuzzypeanut.contacts",
+      "repository": "https://github.com/fuzzypeanut/contacts",
+      "version": "1.0.0-dev.27",
+      "commit": "71e5ab897aa079451894c62217667af4dedc7a0a"
+    }
+  ]
 }
