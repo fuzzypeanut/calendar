@@ -2,7 +2,7 @@
 # Release logic, shared by the real release (.github/workflows/release.yml, a v* tag) and its CI dry-run, so both
 # run the same steps. Formats and trust follow the platform: PRD 0040 (a two-platform OCI index by digest with SBOM
 # and provenance attestations, notice and Trivy referrers) and PRD 0031 (a signed source index that operators add as
-# a source). Everything runs in pinned containers; the host needs Docker with buildx, bash and git.
+# a source). Everything runs in pinned containers; the host needs Docker with buildx, bash, git and jq.
 # Adapted from the plugin template (plugin-template-rust) for Calendar: the manifest is manifest.template.json, the
 # module is Web.Dockerfile's artifact target, and the Contacts lookup contract Calendar consumes comes from the
 # standalone Contacts commit pinned in compat/suite.json.

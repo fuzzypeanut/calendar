@@ -6,15 +6,14 @@
 #     service  Rust unit tests, the storage check, the signed manifest against the platform schema, and the
 #              service suite against the platform's Authorization and Audit
 #     browser  the Calendar module in Chromium with the test-only Shell request fixture (tests/browser.mjs)
-# Everything runs in pinned containers; the host needs only Docker (with Compose), bash, git and tar.
+# Everything runs in pinned containers; the host needs only Docker (with Compose), bash, git, jq and tar.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 mode=${1:-pinned}
 suites=${2:-all}
 rust=rust@sha256:c0a38f5662afdb298898da1d70b909af4bda4e0acff2dc52aea6360a9b9c6956
-suite() { sed -n "s/.*\"$1\": \"\([^\"]*\)\".*/\1/p" compat/suite.json | head -1; }
-repository=$(suite repository)
-pinned=$(suite commit)
+repository=$(jq -er '.platform.repository' compat/suite.json)
+pinned=$(jq -er '.platform.commit' compat/suite.json)
 sdk_pin=$(sed -n 's/^fuzzypeanut-sdk = .*rev = "\([0-9a-f]*\)".*/\1/p' Cargo.toml)
 design_pin=$(sed -n 's/^ARG FP_PLATFORM_COMMIT=\([0-9a-f]*\)$/\1/p' Web.Dockerfile)
 work=$(mktemp -d "${TMPDIR:-/tmp}/fp-calendar-compat.XXXXXXXX")
