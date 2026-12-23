@@ -182,7 +182,11 @@ SQL
             docker stats --no-stream --format '{{.Name}} memory {{.MemUsage}} CPU {{.CPUPerc}}' \
                 "$project-api" "$project-authorization" "$project-audit" "$project-identity" "${project}-postgres-1"
         fi
-        if [[ "${CALENDAR_INTERCHANGE_TEST:-0}" == 1 ]]; then fixture interchange; fi
+        if [[ "${CALENDAR_INTERCHANGE_TEST:-0}" == 1 ]]; then
+            fixture interchange
+            docker restart "$project-api" >/dev/null
+            fixture provider-replay
+        fi
         if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then fixture subscriptions; fi
         if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then
             fixture caldav

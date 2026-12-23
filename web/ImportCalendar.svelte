@@ -16,6 +16,26 @@
   let error = $state('')
   let requestId = ''
 
+  // This file-level summary is informational only. The authorized service
+  // response is the sole source of importable records and duplicate revisions.
+  function exportSummary(ics:string) {
+    const lines = ics.replace(/\r?\n[ \t]/g, '').split(/\r?\n/)
+    const product = lines.find(line => /^PRODID:/i.test(line)) ?? ''
+    const provider = /google calendar/i.test(product) ? 'Google Calendar'
+      : /microsoft.*outlook/i.test(product) ? 'Outlook Calendar' : 'iCalendar'
+    const name = lines.find(line => /^X-WR-CALNAME:/i.test(line))?.split(':').slice(1).join(':').trim().slice(0, 120)
+    const fields = new Set(lines.map(line => line.split(/[;:]/, 1)[0].toUpperCase()))
+    const review:string[] = []
+    if (lines.some(line => /^BEGIN:VALARM$/i.test(line))) review.push('Reminders')
+    if (fields.has('ATTACH')) review.push('Attachments')
+    if (fields.has('CATEGORIES')) review.push('Categories')
+    if (fields.has('ORGANIZER')) review.push('Organizer identity')
+    if (fields.has('ATTENDEE')) review.push('Attendee responses')
+    if (fields.has('URL') || fields.has('CONFERENCE')) review.push('Event and conference links')
+    if ([...fields].some(key => /^X-(GOOGLE|MICROSOFT)-/.test(key))) review.push('Provider-specific fields')
+    return {provider, name, review}
+  }
+
   function reset() {
     preview = undefined
     source = ''
@@ -33,7 +53,13 @@
     }
     busy = true
     try {
-      source = await file.text()
+      const bytes = await file.arrayBuffer()
+      try {
+        source = new TextDecoder('utf-8', {fatal:true}).decode(bytes)
+      } catch {
+        error = 'Choose an ICS file encoded as UTF-8 to preserve event text.'
+        return
+      }
       const result = await context.request<{items:Item[]}>('/import/preview', {
         method:'POST', headers:{'Content-Type':'application/json'},
         body:JSON.stringify({calendarId:target || null, ics:source})
@@ -71,6 +97,7 @@
 </script>
 
 <Dialog bind:open title="Import calendar">
+  <p>Choose one ICS export from Google Calendar, Outlook or another calendar app.</p>
   <form onsubmit={event => { event.preventDefault(); void review() }}>
     <label>Destination
       <select bind:value={target} onchange={reset} disabled={busy}>
@@ -88,6 +115,15 @@
   </form>
   {#if error}<p role="alert">{error}</p>{/if}
   {#if preview}
+    {@const summary = exportSummary(source)}
+    <p role="status">Source reported by file · {summary.provider}{#if summary.name} · <bdi>{summary.name}</bdi>{/if}
+      · {preview.length} {preview.length === 1 ? 'event' : 'events'} available</p>
+    {#if summary.review.length}
+      <p>Review before importing. These fields do not transfer automatically.</p>
+      <ul aria-label="Fields to review">
+        {#each summary.review as field}<li>{field}</li>{/each}
+      </ul>
+    {/if}
     <ul aria-label="Events to import">
       {#each preview as item (item.uid)}
         <li>
@@ -113,5 +149,6 @@
   label { display:grid; gap:.25rem }
   form :global(button) { justify-self:start }
   ul { max-height:40vh; overflow:auto; padding-inline-start:1.25rem }
+  bdi { overflow-wrap:anywhere }
   li + li { margin-block-start:.55rem }
 </style>
