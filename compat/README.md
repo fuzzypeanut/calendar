@@ -22,7 +22,7 @@ against the newest platform (its latest release tag, or `main` until the platfor
 it weekly so a platform change that breaks Calendar is reported before a release depends on it.
 
 Calendar requires Contacts, but no suite here runs Contacts: the manifest check reads the Contacts lookup
-contract from the platform checkout, and the service and browser suites use fixtures for Contacts and Mail.
+contract from the pinned standalone Contacts revision, and the service and browser suites use fixtures for Contacts and Mail.
 The dependency is enforced by Registry admission, which the signed suites exercise in the platform repository
 until Calendar installs from its own releases (PRD 0052 R-6).
 
