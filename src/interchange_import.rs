@@ -162,6 +162,17 @@ fn repeat(rule: &str, start: NaiveDate, zone: Option<Tz>) -> Result<Value, Fault
         .unwrap_or("1")
         .parse::<u16>()
         .map_err(|_| INVALID)?;
+    // Exporters often include WKST even when it cannot change the sequence.
+    // Native weeks start on Monday. Other starts can shift multi-week groups
+    // with explicit weekdays, so never silently reinterpret those rules.
+    if let Some(first) = fields.remove("WKST") {
+        match first {
+            "MO" => {}
+            "TU" | "WE" | "TH" | "FR" | "SA" | "SU"
+                if frequency != "weekly" || interval == 1 || !fields.contains_key("BYDAY") => {}
+            _ => return Err(UNSUPPORTED),
+        }
+    }
     let days = fields
         .remove("BYDAY")
         .map(|days| days.split(',').collect::<Vec<_>>())

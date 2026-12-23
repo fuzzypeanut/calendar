@@ -100,6 +100,7 @@ const server = createServer(async (request, response) => {
             return window.schedulingPreferences ?? null
           }
           if (path === '/import/preview') {
+            if (JSON.parse(options.body).ics.includes('DENIED')) throw Error('Access denied')
             return {items:[{uid:'${receivedUid}',title:'Received fixture',date:'2026-12-08',exceptions:0,existing:null}]}
           }
           if (path === '/import') {
@@ -143,6 +144,38 @@ try {
   page.on('pageerror', error => failures.push(error.message))
   await page.clock.install()
   await page.goto('http://127.0.0.1:' + server.address().port)
+  await page.getByLabel('Calendar settings',{exact:true}).press('Enter')
+  await page.getByRole('button',{name:'Import calendar',exact:true}).click()
+  const importDialog = page.getByRole('dialog',{name:'Import calendar'})
+  const reviewFile = async headers => {
+    const data = receivedIcs.replace('VERSION:2.0', ['VERSION:2.0', ...headers].join('\r\n'))
+    await importDialog.getByLabel('ICS file').setInputFiles({name:'export.ics', mimeType:'text/calendar', buffer:Buffer.from(data)})
+    await importDialog.getByRole('button',{name:'Preview import'}).click()
+  }
+  await reviewFile(['PRODID:-//Google Inc//Google Calendar 70.9054//EN','X-WR-CALNAME:Team',' A',
+    'ATTACH:https://example.invalid/private','BEGIN:VALARM','END:VALARM'])
+  await importDialog.getByRole('status').filter({hasText:/Google Calendar/}).waitFor()
+  assert.match(await importDialog.getByRole('status').textContent(), /TeamA/)
+  const warnings = importDialog.getByRole('list', {name:'Fields to review'})
+  assert.deepEqual(await warnings.getByRole('listitem').allTextContents(), ['Reminders','Attachments'])
+  assert.equal(await importDialog.getByText(/example.invalid/).count(), 0)
+  await reviewFile(['PRODID:-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN','X-MICROSOFT-CDO-BUSYSTATUS:BUSY',
+    'X-WR-CALNAME;VALUE=TEXT;X-LABEL="room:1":Team\\, East\\; Q1:\\nA\\\\B'])
+  await importDialog.getByText(/Outlook Calendar/).waitFor()
+  assert.equal(await importDialog.locator('bdi').textContent(), 'Team, East; Q1: A\\B')
+  assert.deepEqual(await warnings.getByRole('listitem').allTextContents(), ['Provider-specific fields'])
+  await importDialog.getByLabel('ICS file').setInputFiles({name:'broken.ics', mimeType:'text/calendar', buffer:Buffer.from([0xff])})
+  await importDialog.getByRole('button',{name:'Preview import'}).click()
+  await importDialog.getByText(/encoded as UTF-8/).waitFor()
+  assert.equal(await warnings.count(),0)
+  await reviewFile(['X-WR-CALNAME:DENIED'])
+  await importDialog.getByText('Access denied').waitFor()
+  assert.equal(await importDialog.getByRole('status').count(),0)
+  assert.equal(await warnings.count(),0)
+  assert.equal(await page.evaluate(() => window.importedInvitation), undefined)
+  await page.keyboard.press('Escape')
+  await importDialog.waitFor({state:'hidden'})
+  await page.getByLabel('Calendar settings',{exact:true}).press('Escape')
   await page.getByRole('button', { name: 'New event', exact: true }).click()
   await page.getByLabel('Title').fill('Household meeting')
   await page.getByRole('button', { name: 'More options' }).click()

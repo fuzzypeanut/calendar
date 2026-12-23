@@ -310,7 +310,66 @@ def increment_two():
     print("PASS recurrence preserves local time and skips spring gaps without consuming count in New York and Berlin")
 
 
+def provider_exports():
+    # Synthetic single-calendar exports. Keep UIDs distinct to exercise the duplicate path per provider.
+    receipts = []
+    for provider, fields, assertions in [
+        ("-//Google Inc//Google Calendar 70.9054//EN", [
+            "X-WR-CALNAME:School", "BEGIN:VEVENT", "UID:school@example.test", "DTSTAMP:20260201T120000Z",
+            "SUMMARY:School", "DTSTART;VALUE=DATE:20260302", "DTEND;VALUE=DATE:20260304",
+            "RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=MO;COUNT=3", "EXDATE;VALUE=DATE:20260309", "END:VEVENT",
+        ], ["DTSTART;VALUE=DATE:20260302", "DTEND;VALUE=DATE:20260304", "EXDATE;VALUE=DATE:20260309"]),
+        ("-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN", [
+            "BEGIN:VEVENT", "UID:meeting@example.test", "DTSTAMP:20260201T120000Z", "SUMMARY:Meeting",
+            "DTSTART;TZID=America/New_York:20260302T090000", "DTEND;TZID=America/New_York:20260302T100000",
+            "RRULE:FREQ=WEEKLY;WKST=MO;INTERVAL=2;BYDAY=MO;COUNT=3", "X-MICROSOFT-CDO-BUSYSTATUS:BUSY",
+            "END:VEVENT", "BEGIN:VEVENT", "UID:meeting@example.test", "DTSTAMP:20260201T120000Z",
+            "RECURRENCE-ID;TZID=America/New_York:20260316T090000", "SUMMARY:Moved meeting",
+            "DTSTART;TZID=America/New_York:20260316T110000", "DTEND;TZID=America/New_York:20260316T120000",
+            "END:VEVENT",
+        ], ["DTSTART;TZID=America/New_York:20260302T090000", "RECURRENCE-ID;TZID=America/New_York:20260316T090000",
+            "DTSTART:20260316T150000Z", "SUMMARY:Moved meeting"]),
+    ]:
+        ics = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + provider, *fields, "END:VCALENDAR", ""])
+        uid = next(line[4:] for line in fields if line.startswith("UID:"))
+        preview = dict(ics=ics)
+        request(preview, path="import/preview", org="different-organization", expected=403)
+        for invalid in ("XX", "SU;INTERVAL=2") if "WKST=SU" in ics else ("SU",):
+            unsupported = ics.replace("WKST=SU" if "WKST=SU" in ics else "WKST=MO", "WKST=" + invalid)
+            request(dict(ics=unsupported), path="import/preview", expected=422)
+        item, = request(preview, path="import/preview")["items"]
+        assert item["uid"] == uid and item["exceptions"] == 1 and item["existing"] is None
+        assert uid not in request(path="export")
+        payload = dict(ics=ics, decisions={uid: {"action": "create"}})
+        key = str(uuid4())
+        assert request(payload, path="import", key=key) == {"applied": 1}
+        assert request(payload, path="import", key=key) == {"applied": 1}
+        request(payload, path="import", expected=412)
+        item, = request(preview, path="import/preview")["items"]
+        assert item["existing"]["revision"] == 1
+        request(preview, path="import/preview", org="different-organization", expected=403)
+        exported = request(path="export")
+        assert all(fragment in exported for fragment in assertions), exported
+        receipts.append(dict(payload=payload, key=key, uid=uid))
+    write("provider-receipts.json", receipts)
+    print("PASS Google and Outlook offline previews, recurrence boundaries, duplicate handling and isolation")
+
+
+def provider_replay():
+    ready()
+    receipts = json.loads((ROOT / "provider-receipts.json").read_text())
+    assert len(receipts) == 2
+    for receipt in receipts:
+        payload, key = receipt["payload"], receipt["key"]
+        assert request(payload, path="import", key=key) == {"applied": 1}
+        request(payload, path="import", key=key, org="different-organization", expected=403)
+        item, = request(dict(ics=payload["ics"]), path="import/preview")["items"]
+        assert item["uid"] == receipt["uid"] and item["existing"]["revision"] == 1
+    print("PASS provider imports replay after restart without creating or revising events")
+
+
 def interchange():
+    provider_exports()
     uid = "import-round-trip@example.test"
     packet = "\r\n".join([
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Calendar fixture//EN",
@@ -853,4 +912,4 @@ def mail_scheduling():
 
 
 if __name__ == "__main__":
-    {"prepare": prepare, "changes": changes, "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
+    {"prepare": prepare, "changes": changes, "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()

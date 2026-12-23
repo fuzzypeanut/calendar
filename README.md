@@ -63,6 +63,14 @@ native recurrence rules. The parser rejects recurrence constructs it cannot
 represent. Calendar preserves usable IANA timezone definitions supplied by the
 file and uses its bundled IANA data to interpret local times.
 
+For Google Calendar or Outlook, choose one UTF-8 ICS export at a time. Extract
+any archive locally first. After authorization, the preview identifies the
+source reported by the file and flags fields such as reminders and attachments
+for review. It does not contact the provider or fetch linked content. An explicit
+week start is accepted when it preserves the native recurrence. Calendar rejects
+non-Monday week starts on multi-week rules with explicit weekdays. Use recognized
+IANA timezone names or UTC. Windows timezone identifiers remain unsupported.
+
 **Export calendar** downloads one personal or named calendar. Named exports
 require full access and apply the current event visibility rules to every
 series and exception. Shared exports omit attendee and reminder details.
