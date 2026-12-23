@@ -12,4 +12,6 @@ An authorized migration preview must identify supported calendars, records that 
 | Preserve all-day boundaries and zoned weekly recurrences with exceptions. Reject unsupported week boundaries before writing. | Google Calendar and Outlook synthetic exports in the service suite |
 | Preserve duplicate detection, idempotency and tenant isolation. | Replay each import and preview again with the original and an unauthorized organization |
 
-Qualification against representative real exports and replay across a service restart remain open. There is no direct provider connection.
+Docker verification on AMD64 passed with the platform pinned at `1cddcf95062e730f78f2f335af845c3700c6186f`. The command `bash tests/compat.sh pinned service` exercised the native service, including replay after a restart, against PostgreSQL, Authorization and Audit. The command `docker build --target browser -f Web.Dockerfile .` checked and built the module and ran Chromium with a Shell request fixture. The final module also passed `tests/manifest.sh` against the pinned platform.
+
+Qualification against representative real exports remains open. Windows timezone identifiers remain unsupported. There is no direct provider connection.
