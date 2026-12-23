@@ -16,6 +16,20 @@
   let error = $state('')
   let requestId = ''
 
+  function calendarName(lines:string[]) {
+    const line = lines.find(line => /^X-WR-CALNAME[;:]/i.test(line))
+    if (!line) return
+    // Colons inside quoted parameters belong to the parameter, not the text.
+    let quoted = false
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === '"') quoted = !quoted
+      if (!quoted && line[i] === ':') {
+        return line.slice(i + 1).replace(/\\([\\,;nN])/g, (_, c:string) =>
+          c === 'n' || c === 'N' ? ' ' : c).trim().slice(0, 120)
+      }
+    }
+  }
+
   // This file-level summary is informational only. The authorized service
   // response is the sole source of importable records and duplicate revisions.
   function exportSummary(ics:string) {
@@ -23,7 +37,7 @@
     const product = lines.find(line => /^PRODID:/i.test(line)) ?? ''
     const provider = /google calendar/i.test(product) ? 'Google Calendar'
       : /microsoft.*outlook/i.test(product) ? 'Outlook Calendar' : 'iCalendar'
-    const name = lines.find(line => /^X-WR-CALNAME:/i.test(line))?.split(':').slice(1).join(':').trim().slice(0, 120)
+    const name = calendarName(lines)
     const fields = new Set(lines.map(line => line.split(/[;:]/, 1)[0].toUpperCase()))
     const review:string[] = []
     if (lines.some(line => /^BEGIN:VALARM$/i.test(line))) review.push('Reminders')

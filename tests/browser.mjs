@@ -159,8 +159,10 @@ try {
   const warnings = importDialog.getByRole('list', {name:'Fields to review'})
   assert.deepEqual(await warnings.getByRole('listitem').allTextContents(), ['Reminders','Attachments'])
   assert.equal(await importDialog.getByText(/example.invalid/).count(), 0)
-  await reviewFile(['PRODID:-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN','X-MICROSOFT-CDO-BUSYSTATUS:BUSY'])
+  await reviewFile(['PRODID:-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN','X-MICROSOFT-CDO-BUSYSTATUS:BUSY',
+    'X-WR-CALNAME;VALUE=TEXT;X-LABEL="room:1":Team\\, East\\; Q1:\\nA\\\\B'])
   await importDialog.getByText(/Outlook Calendar/).waitFor()
+  assert.equal(await importDialog.locator('bdi').textContent(), 'Team, East; Q1: A\\B')
   assert.deepEqual(await warnings.getByRole('listitem').allTextContents(), ['Provider-specific fields'])
   await importDialog.getByLabel('ICS file').setInputFiles({name:'broken.ics', mimeType:'text/calendar', buffer:Buffer.from([0xff])})
   await importDialog.getByRole('button',{name:'Preview import'}).click()
