@@ -2,7 +2,7 @@ mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use ical::{
     parser::ical::component::{IcalEvent, IcalTimeZone, IcalTimeZoneTransitionType},
@@ -105,7 +105,9 @@ fn time(property: &Property, zone: Tz) -> Result<(NaiveDateTime, &'static str), 
     Ok((local, "earlier"))
 }
 
-fn schedule(event: &IcalEvent) -> Result<(Value, NaiveDate, Option<Tz>), Fault> {
+type TimedStart = (Tz, NaiveTime);
+
+fn schedule(event: &IcalEvent) -> Result<(Value, NaiveDate, Option<TimedStart>), Fault> {
     let start = property(event, "DTSTART").ok_or(INVALID)?;
     let end = property(event, "DTEND");
     if parameter(start, "VALUE") == Some("DATE") {
@@ -140,11 +142,11 @@ fn schedule(event: &IcalEvent) -> Result<(Value, NaiveDate, Option<Tz>), Fault> 
     Ok((
         json!({"kind":"timed","start":start,"end":end,"timezone":zone.name(),"startFold":start_fold,"endFold":end_fold}),
         start.date(),
-        Some(zone),
+        Some((zone, start.time())),
     ))
 }
 
-fn repeat(rule: &str, start: NaiveDate, zone: Option<Tz>) -> Result<Value, Fault> {
+fn repeat(rule: &str, start: NaiveDate, timed: Option<TimedStart>) -> Result<Value, Fault> {
     let mut fields = HashMap::new();
     for item in rule.split(';') {
         let (name, value) = item.split_once('=').ok_or(INVALID)?;
@@ -184,16 +186,34 @@ fn repeat(rule: &str, start: NaiveDate, zone: Option<Tz>) -> Result<Value, Fault
     } else {
         "date"
     };
+    // Outlook writes a single monthly weekday and its position separately.
+    // All other BYSETPOS forms must stay unsupported, including weekday sets.
+    let position = if month_mode == "weekday" {
+        fields.remove("BYSETPOS")
+    } else {
+        None
+    };
     let end = match (fields.remove("COUNT"), fields.remove("UNTIL")) {
         (Some(count), None) => {
             json!({"kind":"count","count":count.parse::<u16>().map_err(|_| INVALID)?})
         }
         (None, Some(until)) => {
-            let day = if let Some(zone) = zone {
+            let day = if let Some((zone, start_time)) = timed {
                 let utc = NaiveDateTime::parse_from_str(until, "%Y%m%dT%H%M%SZ")
                     .map_err(|_| UNSUPPORTED)?
                     .and_utc();
-                utc.with_timezone(&zone).date_naive()
+                // A native end date includes the whole day. UNTIL includes
+                // starts only through the specified instant. Compare in UTC
+                // so the first occurrence of a repeated hour stays included.
+                let local = utc.with_timezone(&zone).date_naive();
+                let candidate = zone
+                    .from_local_datetime(&local.and_time(start_time))
+                    .earliest();
+                if candidate.is_some_and(|instant| instant > utc) {
+                    local.pred_opt().ok_or(INVALID)?
+                } else {
+                    local
+                }
             } else {
                 date(until)?
             };
@@ -215,12 +235,19 @@ fn repeat(rule: &str, start: NaiveDate, zone: Option<Tz>) -> Result<Value, Fault
         let native: crate::recurrence::Repeat =
             serde_json::from_value(result.clone()).map_err(|_| UNSUPPORTED)?;
         let native_rule = native.date_rule(start).map_err(|_| UNSUPPORTED)?;
-        if days.len() != 1
-            || native_rule
-                .split(';')
-                .find_map(|field| field.strip_prefix("BYDAY="))
-                != days.first().copied()
-        {
+        let [day] = days.as_slice() else {
+            return Err(UNSUPPORTED);
+        };
+        let ordinal = native_rule
+            .split(';')
+            .find_map(|field| field.strip_prefix("BYDAY="))
+            .ok_or(UNSUPPORTED)?;
+        let matches_start = match position {
+            None => ordinal == *day,
+            Some(n @ ("1" | "2" | "3" | "4" | "5")) => ordinal.strip_prefix(n) == Some(*day),
+            _ => false,
+        };
+        if !matches_start {
             return Err(UNSUPPORTED);
         }
     }
@@ -228,7 +255,7 @@ fn repeat(rule: &str, start: NaiveDate, zone: Option<Tz>) -> Result<Value, Fault
 }
 
 fn details(event: &IcalEvent) -> Result<Details, Fault> {
-    let (when, start, zone) = schedule(event)?;
+    let (when, start, timed) = schedule(event)?;
     if ["RDATE", "EXRULE"]
         .iter()
         .any(|name| property(event, name).is_some())
@@ -245,7 +272,7 @@ fn details(event: &IcalEvent) -> Result<Details, Fault> {
         "status":if value(event,"STATUS")==Some("TENTATIVE") {"tentative"} else {"confirmed"},
     });
     if let Some(rule) = value(event, "RRULE") {
-        fields["repeat"] = repeat(rule, start, zone)?;
+        fields["repeat"] = repeat(rule, start, timed)?;
     }
     let mut attendees = Vec::new();
     for attendee in event
@@ -845,6 +872,52 @@ mod tests {
         format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{zones}BEGIN:VEVENT\r\nUID:zone-test\r\nSUMMARY:Eastern Standard Time\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         )
+    }
+
+    #[test]
+    fn timed_until_includes_only_starts_through_the_cutoff_instant() {
+        let start = NaiveDate::from_ymd_opt(2025, 10, 26).unwrap();
+        let timed = (
+            chrono_tz::America::New_York,
+            NaiveTime::from_hms_opt(1, 30, 0).unwrap(),
+        );
+        for (until, expected) in [
+            ("20251102T052959Z", "2025-11-01"),
+            ("20251102T053000Z", "2025-11-02"),
+            // 01:15 EST follows the first 01:30 EDT.
+            ("20251102T061500Z", "2025-11-02"),
+            ("20251109T062959Z", "2025-11-08"),
+            ("20251109T063000Z", "2025-11-09"),
+        ] {
+            let rule = format!("FREQ=WEEKLY;UNTIL={until}");
+            let result = repeat(&rule, start, Some(timed)).ok().unwrap();
+            assert_eq!(result["end"]["date"], expected, "{until}");
+        }
+    }
+
+    #[test]
+    fn monthly_position_must_exactly_match_the_native_weekday_rule() {
+        let start = NaiveDate::from_ymd_opt(2025, 1, 15).unwrap();
+        let native = repeat("FREQ=MONTHLY;BYDAY=3WE;COUNT=12", start, None)
+            .ok()
+            .unwrap();
+        let outlook = repeat("FREQ=MONTHLY;COUNT=12;BYDAY=WE;BYSETPOS=3", start, None)
+            .ok()
+            .unwrap();
+        assert_eq!(outlook, native);
+        for rule in [
+            "FREQ=MONTHLY;BYDAY=WE;BYSETPOS=2",
+            "FREQ=MONTHLY;BYDAY=TU;BYSETPOS=3",
+            "FREQ=MONTHLY;BYDAY=TU,WE;BYSETPOS=3",
+            "FREQ=MONTHLY;BYDAY=3WE;BYSETPOS=3",
+            "FREQ=MONTHLY;BYDAY=WE;BYSETPOS=-1",
+            "FREQ=MONTHLY;BYDAY=WE;BYSETPOS=3,4",
+            "FREQ=MONTHLY;BYDAY=WE;BYSETPOS=3;BYSETPOS=3",
+            "FREQ=MONTHLY;BYSETPOS=3",
+            "FREQ=WEEKLY;BYDAY=WE;BYSETPOS=3",
+        ] {
+            assert!(repeat(rule, start, None).is_err(), "{rule}");
+        }
     }
 
     #[test]
