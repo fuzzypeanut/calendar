@@ -16,6 +16,7 @@ axum-server = { version = "=0.8.0", features = ["tls-rustls-no-provider"] }
 chrono = { version = "=0.4.44", default-features = false, features = ["clock", "serde"] }
 ical = { version = "=0.11.0", default-features = false, features = ["ical"] }
 chrono-tz = { version = "=0.10.4", features = ["serde"] }
+windows-zones = "=0.2.0"
 rrule = "=0.14.0"
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "=1.0.228", features = ["derive"] }

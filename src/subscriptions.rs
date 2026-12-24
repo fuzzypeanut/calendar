@@ -145,7 +145,7 @@ impl Policy {
             data.extend_from_slice(&chunk);
         }
         let decoded = std::str::from_utf8(&data).map_err(|_| "unsupportedCalendar")?;
-        interchange_import::parse(decoded, true).map_err(|_| "unsupportedCalendar")
+        interchange_import::parse(decoded, interchange_import::Source::Subscription).map_err(|_| "unsupportedCalendar")
     }
 }
 

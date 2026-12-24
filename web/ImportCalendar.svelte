@@ -47,7 +47,8 @@
     if (fields.has('ATTENDEE')) review.push('Attendee responses')
     if (fields.has('URL') || fields.has('CONFERENCE')) review.push('Event and conference links')
     if ([...fields].some(key => /^X-(GOOGLE|MICROSOFT)-/.test(key))) review.push('Provider-specific fields')
-    return {provider, name, review}
+    const zoned = lines.some(line => /^(?:DTSTART|DTEND|EXDATE|RECURRENCE-ID);[^:]*\bTZID=/i.test(line))
+    return {provider, name, review, zoned}
   }
 
   function reset() {
@@ -132,6 +133,9 @@
     {@const summary = exportSummary(source)}
     <p role="status">Source reported by file · {summary.provider}{#if summary.name} · <bdi>{summary.name}</bdi>{/if}
       · {preview.length} {preview.length === 1 ? 'event' : 'events'} available</p>
+    {#if summary.zoned}
+      <p>Check local times and daylight-saving dates. Windows timezone names use the default IANA zone for each name.</p>
+    {/if}
     {#if summary.review.length}
       <p>Review before importing. These fields do not transfer automatically.</p>
       <ul aria-label="Fields to review">

@@ -68,8 +68,14 @@ any archive locally first. After authorization, the preview identifies the
 source reported by the file and flags fields such as reminders and attachments
 for review. It does not contact the provider or fetch linked content. An explicit
 week start is accepted when it preserves the native recurrence. Calendar rejects
-non-Monday week starts on multi-week rules with explicit weekdays. Use recognized
-IANA timezone names or UTC. Windows timezone identifiers remain unsupported.
+non-Monday week starts on multi-week rules with explicit weekdays.
+
+File imports also accept exact Windows timezone names such as `Eastern Standard
+Time`. Calendar uses the Unicode CLDR default IANA zone for each name and its
+bundled daylight-saving rules. Check dates for regional differences. If the
+export defines its own rules for the Windows name or its IANA equivalent,
+export again with IANA names or UTC. CalDAV and subscriptions still require
+IANA names or UTC.
 
 **Export calendar** downloads one personal or named calendar. Named exports
 require full access and apply the current event visibility rules to every

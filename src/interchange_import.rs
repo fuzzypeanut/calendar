@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{NaiveDate, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
@@ -288,8 +288,8 @@ fn timezone_definition(zone: &IcalTimeZone) -> Result<Option<(String, String)>, 
         .and_then(|property| property.value.as_deref())
         .ok_or(INVALID)?;
     if key.parse::<Tz>().is_err() {
-        // Unused custom definitions do not affect an event. A DTSTART that refers
-        // to a custom timezone is rejected by the native schedule parser.
+        // Keep only IANA definitions. File imports check Windows names against
+        // the original set of declarations before translating any references.
         return Ok(None);
     }
     let mut lines = vec!["BEGIN:VTIMEZONE".into(), format!("TZID:{key}")];
@@ -334,7 +334,56 @@ fn timezone_definition(zone: &IcalTimeZone) -> Result<Option<(String, String)>, 
     Ok(Some((key.into(), definition)))
 }
 
-pub(crate) fn parse(input: &str, allow_empty: bool) -> Result<Vec<Imported>, Fault> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Source {
+    File,
+    CalDav,
+    Subscription,
+}
+
+// Translate only parsed temporal parameters. A file-defined zone could have
+// different transitions from CLDR's representative. Never reinterpret those
+// rules or associate a separate IANA definition with a translated event.
+fn translate_file_zones(event: &mut IcalEvent, declared: &BTreeSet<&str>) -> Result<(), Fault> {
+    for field in &mut event.properties {
+        if !matches!(
+            field.name.as_str(),
+            "DTSTART" | "DTEND" | "EXDATE" | "RECURRENCE-ID"
+        ) {
+            continue;
+        }
+        let date_only = parameter(field, "VALUE") == Some("DATE");
+        let Some(params) = &mut field.params else {
+            continue;
+        };
+        let mut zones = params.iter_mut().filter(|(key, _)| key == "TZID");
+        let Some((_, names)) = zones.next() else {
+            continue;
+        };
+        let [name] = names.as_mut_slice() else {
+            return Err(UNSUPPORTED);
+        };
+        if zones.next().is_some()
+            || date_only
+            || field.value.as_deref().is_some_and(|values| {
+                values.split(',').any(|value| value.ends_with('Z'))
+            })
+        {
+            return Err(UNSUPPORTED);
+        }
+        if name.parse::<Tz>().is_ok() {
+            continue;
+        }
+        let zone = windows_zones::iana(name).ok_or(UNSUPPORTED)?;
+        if declared.contains(name.as_str()) || declared.contains(zone) {
+            return Err(UNSUPPORTED);
+        }
+        *name = zone.to_owned();
+    }
+    Ok(())
+}
+
+pub(crate) fn parse(input: &str, source: Source) -> Result<Vec<Imported>, Fault> {
     if input.len() > 240 * 1024 || input.contains('\0') {
         return Err(INVALID);
     }
@@ -344,12 +393,18 @@ pub(crate) fn parse(input: &str, allow_empty: bool) -> Result<Vec<Imported>, Fau
     let document = calendar.next().ok_or(INVALID)?.map_err(|_| INVALID)?;
     if calendar.next().is_some()
         || document.events.len() > 500
-        || (!allow_empty && document.events.is_empty())
+        || (source != Source::Subscription && document.events.is_empty())
     {
         return Err(INVALID);
     }
     let mut zones = BTreeMap::new();
+    let mut declared = BTreeSet::new();
     for zone in &document.timezones {
+        if source == Source::File {
+            for field in zone.properties.iter().filter(|field| field.name == "TZID") {
+                declared.insert(field.value.as_deref().ok_or(INVALID)?);
+            }
+        }
         if let Some((key, value)) = timezone_definition(zone)?
             && zones.insert(key, value).is_some()
         {
@@ -357,7 +412,10 @@ pub(crate) fn parse(input: &str, allow_empty: bool) -> Result<Vec<Imported>, Fau
         }
     }
     let mut grouped = BTreeMap::<String, (Option<IcalEvent>, Vec<IcalEvent>)>::new();
-    for event in document.events {
+    for mut event in document.events {
+        if source == Source::File {
+            translate_file_zones(&mut event, &declared)?;
+        }
         for field in [
             "UID",
             "RECURRENCE-ID",
@@ -543,7 +601,7 @@ pub(crate) async fn preview(
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
     let Json(payload) = body.map_err(|_| INVALID)?;
-    let events = parse(&payload.ics, false)?;
+    let events = parse(&payload.ics, Source::File)?;
     let mut db = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *db)
@@ -583,7 +641,7 @@ pub(crate) async fn commit(
     let key = request_id(&headers)?;
     let digest = Sha256::digest(&bytes);
     let payload: Commit = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
-    let events = parse(&payload.ics, false)?;
+    let events = parse(&payload.ics, Source::File)?;
     if events.len() != payload.decisions.len()
         || events
             .iter()
@@ -725,4 +783,56 @@ pub(crate) async fn store_event(
     .execute(&mut *db)
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn calendar(fields: &str, zones: &str) -> String {
+        format!(
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{zones}BEGIN:VEVENT\r\nUID:zone-test\r\nSUMMARY:Eastern Standard Time\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        )
+    }
+
+    #[test]
+    fn only_imports_translate_windows_timezones() {
+        let input = calendar(
+            "DTSTART;TZID=\"W. Europe Standard Time\":20260910T090000\r\nDTEND;TZID=W. Europe Standard Time:20260910T100000",
+            "",
+        );
+        let events = parse(&input, Source::File).ok().unwrap();
+        assert_eq!(events[0].details.timezone(), Some(chrono_tz::Europe::Berlin));
+        assert_eq!(events[0].details.title(), "Eastern Standard Time");
+        assert!(parse(&input, Source::CalDav).is_err());
+        assert!(parse(&input, Source::Subscription).is_err());
+        let empty = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n";
+        assert!(parse(empty, Source::File).is_err());
+        assert!(parse(empty, Source::CalDav).is_err());
+        assert!(parse(empty, Source::Subscription).is_ok());
+    }
+
+    #[test]
+    fn windows_names_cannot_override_custom_rules_or_invalid_time_parameters() {
+        let start = "DTSTART;TZID=Eastern Standard Time:20260302T090000";
+        let end = "DTEND;TZID=Eastern Standard Time:20260302T100000";
+        for bad in [
+            "DTSTART;TZID=Fake Standard Time:20260302T090000",
+            "DTSTART;TZID=Pacific Standard Time:20260302T090000",
+            "DTSTART;TZID=Eastern Standard Time:20260302T090000Z",
+            "DTSTART;TZID=Eastern Standard Time;TZID=Eastern Standard Time:20260302T090000",
+            "DTSTART;TZID=Eastern Standard Time,Pacific Standard Time:20260302T090000",
+        ] {
+            assert!(parse(&calendar(&format!("{bad}\r\n{end}"), ""), Source::File).is_err(), "{bad}");
+        }
+        let all_day = "DTSTART;VALUE=DATE;TZID=Eastern Standard Time:20260302";
+        assert!(parse(&calendar(all_day, ""), Source::File).is_err());
+        let fields = format!("{start}\r\n{end}");
+        for name in ["Eastern Standard Time", "America/New_York"] {
+            let zone = format!(
+                "BEGIN:VTIMEZONE\r\nTZID:{name}\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0200\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+            );
+            assert!(parse(&calendar(&fields, &zone), Source::File).is_err());
+        }
+    }
 }
