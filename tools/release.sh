@@ -84,25 +84,49 @@ exceptions() {
 image() {
     [[ $# == 2 && ( "$1" == amd64 || "$1" == arm64 ) ]] || fail 'Usage: release.sh image amd64|arm64 OUT'
     exceptions
-    local arch=$1 out builder revision layout
+    local arch=$1 out revision layout platform source distribution published license
     mkdir -p "$2"
     out=$(realpath "$2")
     revision=$(git rev-parse HEAD)
     export SOURCE_DATE_EPOCH
     SOURCE_DATE_EPOCH=$(git log -1 --format=%ct HEAD)
     say "Building linux/$arch from $revision"
-    # The notice bundle is what the image carries under /usr/share/licenses (Dockerfile), attached as a referrer.
+    # The release image and its target-specific crate inventory use the same Calendar commit.
+    work=$(mktemp -d)
+    trap 'rm -rf -- "$work"' EXIT
+    source=$work/source/components/calendar
+    mkdir -p "$source"
+    git archive "$revision" | tar -xf - -C "$source"
+    volume "$work" ro
+    platform=$(field "$source/compat/suite.json" platform commit)
+    [[ "$platform" =~ ^[0-9a-f]{40}$ ]] || fail 'Invalid platform commit'
+    git init -q "$work/platform"
+    git -C "$work/platform" remote add origin https://github.com/fuzzypeanut/fuzzypeanut
+    git -C "$work/platform" fetch -q --depth=1 --filter=blob:none origin "$platform"
+    git -C "$work/platform" checkout -q "$platform" -- tools/distribution/{notices.sh,notices,describe_image.py}
+    distribution=$work/platform/tools/distribution
+    cp "$source/LICENSE" "$source/NOTICE" "$work/source/"
+    bash "$distribution/notices.sh" "$work/source" calendar "$arch" "$work/notices"
+    cp "$source/THIRD_PARTY_LICENSES.md" "$work/notices/"
+    cp "$source/Dockerfile" "$work/Dockerfile"
+    printf '\nCOPY --from=fp-notices / /usr/share/licenses/fuzzypeanut/calendar/\n' >>"$work/Dockerfile"
     tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" -cf "$out/$arch.notices.tar" \
-        LICENSE NOTICE THIRD_PARTY_LICENSES.md
+        -C "$work/notices" .
+    published=$image_repository
+    license=$(field "$source/manifest.template.json" license)
     builder=fp-release-$$
     docker buildx create --name "$builder" --driver docker-container >/dev/null
-    # shellcheck disable=SC2064
-    trap "docker buildx rm '$builder' >/dev/null 2>&1 || true" EXIT
+    trap 'docker buildx rm "$builder" >/dev/null 2>&1 || true; rm -rf -- "$work"' EXIT
     docker buildx build --builder "$builder" --platform "linux/$arch" --provenance=mode=max --sbom=true \
+        --tag "$published:git-$revision" \
         --label "org.opencontainers.image.revision=$revision" \
-        --label "org.opencontainers.image.licenses=$(field "$manifest" license)" \
+        --label "org.opencontainers.image.licenses=$license" \
         ${GITHUB_REPOSITORY:+--label "org.opencontainers.image.source=${GITHUB_SERVER_URL:-https://github.com}/$GITHUB_REPOSITORY"} \
-        --output "type=oci,dest=$out/$arch.oci.tar,rewrite-timestamp=true" -f Dockerfile .
+        --build-context "fp-notices=$work/notices" --file "$work/Dockerfile" \
+        --output "type=oci,dest=$out/$arch.oci.tar,rewrite-timestamp=true" "$source"
+    # Check the image revision, both attestation subjects and the installed component inventory.
+    volume "$out" ro
+    py "$distribution/describe_image.py" "$out/$arch.oci.tar" "$arch" "$revision"
     say "Scanning linux/$arch (HIGH and CRITICAL fail the release, except tools/trivy-exceptions.txt)"
     layout=$(mktemp -d)
     tar -xf "$out/$arch.oci.tar" -C "$layout"
@@ -118,7 +142,6 @@ image() {
         convert --scanners vuln --format table --show-suppressed "/out/$arch.vulnerabilities.json" || ((status))
     ((status == 0)) || fail "Trivy found HIGH or CRITICAL vulnerabilities in linux/$arch"
     # The binary embeds its dependency list (cargo auditable, Dockerfile); a scan that found no Rust crates is no scan.
-    volume "$out" ro
     local crates
     crates=$(py -c 'import json, sys
 print(sum(len(r.get("Packages") or []) for r in json.load(open(sys.argv[1])).get("Results", []) if r.get("Type") == "rustbinary"))' \
@@ -296,6 +319,16 @@ dry_run() {
     base=$(field "$manifest" version)
     if [[ "$base" == *-* ]]; then base=$base.ci; else base=$base-ci; fi
     export FP_RELEASE_KEYS=$work/keys FP_PLAIN_HTTP=1 FP_PUSH_REPOSITORY=localhost:$port/${repository#*/}
+    # Exercise the real merge gate before publishing to the disposable registry.
+    mkdir "$work/incomplete"
+    cp "$artifacts/amd64.oci.tar" "$work/incomplete/"
+    tar -cf "$work/incomplete/amd64.notices.tar" LICENSE NOTICE THIRD_PARTY_LICENSES.md
+    status=0
+    (volume "$work/incomplete"; py tools/release.py merge "$work/incomplete/amd64.oci.tar" \
+        "$work/incomplete/arm64.oci.tar" "$work/incomplete/layout" test) >"$work/incomplete.log" 2>&1 || status=$?
+    [[ $status != 0 ]] && grep -q 'amd64: notice referrer missing' "$work/incomplete.log" ||
+        { cat "$work/incomplete.log"; fail 'Expected refusal of incomplete notices'; }
+    say 'PASS an incomplete notice referrer is refused'
     (stage "$artifacts" "$base.$n" "$n" "$work/first")
     FP_PREVIOUS_SOURCE=$work/first/site stage "$artifacts" "$base.$((n + 1))" "$((n + 1))" "$out"
     [[ "$(py -c 'import json, sys; print(" ".join(v["version"] for p in json.load(open(sys.argv[1]))["plugins"] for v in p["versions"]))' \
