@@ -2,7 +2,7 @@
 
 Calendar is a Svelte workspace mounted through the versioned Shell contribution API. The separately built Rust service owns personal events in its PostgreSQL database.
 
-This is a native application of [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). It was split from `components/calendar` of the platform repository with its history (PRD 0052, step 4) and follows the layout of the [plugin template](https://github.com/fuzzypeanut/plugin-template-rust) (application option), keeping its existing source layout. During the transition the platform repository still builds and installs its own copy, so a change to Calendar lands in both repositories in the same form. The platform switches to this repository's signed releases once those exist (PRD 0052 R-5 to R-7).
+This repository owns Calendar for [FuzzyPeanut](https://github.com/fuzzypeanut/fuzzypeanut). Submit Calendar code, tests and application PRDs here only. The platform installer builds Calendar at the revision in its [suite manifest](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/compat/suite.json). For local integration, set `FP_COMPONENT_DIR_CALENDAR` to the absolute path of this checkout when running the platform installer. The installer still signs the package and submits it to the Registry.
 
 The first development slice includes day, week, month and agenda views, a mini-calendar, keyboard-editable event forms, quick creation, and pointer scheduling. The browser displays timed events in the browser's timezone. The editor retains each timed event's IANA zone and the selected occurrence of ambiguous fall-back times. Spring-forward gaps are rejected. All-day events use an exclusive end date.
 
@@ -23,7 +23,7 @@ The Rust SDK (`Cargo.toml`) and the design system (`Web.Dockerfile`) come from t
 
 The browser target exercises the actual mount module with a test-only request fixture. The storage test initializes a network-disabled PostgreSQL database on tmpfs. It checks the actual migration, scoped range overlap and exclusive all-day end dates. Both are component checks. See the [signed Compose and Restricted K3s evidence](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/docs/verification-calendar.md) for the live Shell verification and measured API workload.
 
-Calendar requires Contacts, which no suite here runs: the manifest check takes the Contacts lookup contract from the pinned Contacts repository using Git and jq, and the service and browser suites use fixtures for Contacts and Mail. The signed suites (`tests/signed-browser.mjs` and `tests/mail-signed.mjs`, which need the signed platform with real Contacts and Mail) still run from the platform repository's `components/calendar` until Calendar installs from its own releases (PRD 0052 R-6).
+Calendar requires Contacts. The manifest check reads the lookup contract from the pinned Contacts repository using Git and jq. The service and browser suites use fixtures for Contacts and Mail. For integration with real Contacts and Mail, run this repository’s [Calendar](tests/signed-browser.mjs) and [Mail scheduling](tests/mail-signed.mjs) workflows against a signed suite installation.
 
 ## Releasing
 

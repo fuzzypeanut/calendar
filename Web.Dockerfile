@@ -11,8 +11,7 @@ RUN git init -q /tmp/platform && \
     test "$(git -C /tmp/platform rev-parse FETCH_HEAD)" = "$FP_PLATFORM_COMMIT" && \
     mkdir -p /src/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /src && \
     rm -rf /tmp/platform
-# The module keeps the platform layout (components/calendar next to components/design-system), so its sources
-# stay identical to the platform copy until that copy is removed (PRD 0052 R-7).
+# Build beside the pinned design system so the module's relative imports resolve.
 WORKDIR /src/components/calendar
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts && ln -s calendar/node_modules ../node_modules
