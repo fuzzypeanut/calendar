@@ -17,7 +17,7 @@ system, builds the platform's Authorization and Audit, and runs:
 - `browser`: the built module in Chromium with the clearly identified test-only Shell request fixture
   (`tests/browser.mjs`, the `browser` target of `Web.Dockerfile`).
 
-CI runs both on every pull request and push on AMD64 and ARM64. `bash tests/compat.sh latest` does the same
+CI runs both on every pull request and push on AMD64. `bash tests/compat.sh latest` does the same
 against the newest platform (its latest release tag, or `main` until the platform publishes releases); CI runs
 it weekly so a platform change that breaks Calendar is reported before a release depends on it.
 
