@@ -76,7 +76,10 @@ any archive locally first. After authorization, the preview identifies the
 source reported by the file and flags fields such as reminders and attachments
 for review. It does not contact the provider or fetch linked content. An explicit
 week start is accepted when it preserves the native recurrence. Calendar rejects
-non-Monday week starts on multi-week rules with explicit weekdays.
+non-Monday week starts on multi-week rules with explicit weekdays. Outlook
+monthly patterns such as “third Wednesday” are supported when the file
+specifies one weekday and one positive position matching the first event.
+A timed series includes only starts through its exact cutoff instant.
 
 File imports also accept exact Windows timezone names such as `Eastern Standard
 Time`. Calendar uses the Unicode CLDR default IANA zone for each name and its

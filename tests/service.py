@@ -353,16 +353,35 @@ def provider_exports():
             "DTSTART;TZID=Eastern Standard Time:20260316T110000", "DTEND;TZID=Eastern Standard Time:20260316T120000",
             "END:VEVENT",
         ], ["EXDATE;TZID=America/New_York:20260330T090000", "SUMMARY:Outlook zone moved"]),
+        ("-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN", [
+            "BEGIN:VTIMEZONE", "TZID:Pacific Standard Time",
+            "BEGIN:STANDARD", "DTSTART:16011104T020000", "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11",
+            "TZOFFSETFROM:-0700", "TZOFFSETTO:-0800", "END:STANDARD",
+            "BEGIN:DAYLIGHT", "DTSTART:16010311T020000", "RRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3",
+            "TZOFFSETFROM:-0800", "TZOFFSETTO:-0700", "END:DAYLIGHT", "END:VTIMEZONE",
+            "BEGIN:VEVENT", "UID:outlook-monthly@example.test", "DTSTAMP:20241201T120000Z",
+            "SUMMARY:Outlook monthly", 'DTSTART;TZID="Pacific Standard Time":20250115T080000',
+            'DTEND;TZID="Pacific Standard Time":20250115T090000',
+            "RRULE:FREQ=MONTHLY;COUNT=12;BYDAY=WE;BYSETPOS=3", "END:VEVENT",
+        ], ["DTSTART;TZID=America/Los_Angeles:20250115T080000", "BYDAY=3WE"]),
     ]:
         ics = "\r\n".join(["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:" + provider, *fields, "END:VCALENDAR", ""])
         uid = next(line[4:] for line in fields if line.startswith("UID:"))
         preview = dict(ics=ics)
         request(preview, path="import/preview", org="different-organization", expected=403)
-        for invalid in ("XX", "SU;INTERVAL=2") if "WKST=SU" in ics else ("SU",):
-            unsupported = ics.replace("WKST=SU" if "WKST=SU" in ics else "WKST=MO", "WKST=" + invalid)
-            request(dict(ics=unsupported), path="import/preview", expected=422)
-        windows = "Eastern Standard Time" in ics
-        if windows:
+        monthly = "BYSETPOS=" in ics
+        eastern = "Eastern Standard Time" in ics
+        if monthly:
+            for invalid in ("BYDAY=WE;BYSETPOS=2", "BYDAY=MO,WE;BYSETPOS=3"):
+                unsupported = ics.replace("BYDAY=WE;BYSETPOS=3", invalid)
+                request(dict(ics=unsupported), path="import/preview", expected=422)
+                request(dict(ics=unsupported, decisions={uid: {"action": "create"}}), path="import", expected=422)
+                assert uid not in request(path="export")
+        else:
+            for invalid in ("XX", "SU;INTERVAL=2") if "WKST=SU" in ics else ("SU",):
+                unsupported = ics.replace("WKST=SU" if "WKST=SU" in ics else "WKST=MO", "WKST=" + invalid)
+                request(dict(ics=unsupported), path="import/preview", expected=422)
+        if eastern:
             # A fixed March 8 agrees with New York in 2026 but shifts the spring transition in 2027.
             later_conflict = ics.replace("BYDAY=2SU", "BYMONTHDAY=8").replace("16010311", "16010308")
             for invalid in [
@@ -374,7 +393,8 @@ def provider_exports():
                 request(dict(ics=invalid, decisions={uid: {"action": "create"}}), path="import", expected=422)
                 assert uid not in request(path="export")
         item, = request(preview, path="import/preview")["items"]
-        assert item["uid"] == uid and item["exceptions"] == (2 if windows else 1) and item["existing"] is None
+        expected_exceptions = 0 if monthly else 2 if eastern else 1
+        assert item["uid"] == uid and item["exceptions"] == expected_exceptions and item["existing"] is None
         assert uid not in request(path="export")
         payload = dict(ics=ics, decisions={uid: {"action": "create"}})
         key = str(uuid4())
@@ -386,7 +406,21 @@ def provider_exports():
         request(preview, path="import/preview", org="different-organization", expected=403)
         exported = request(path="export")
         assert all(fragment in exported for fragment in assertions), exported
-        if windows:
+        if monthly:
+            starts = []
+            for start, end in [("2025-01-01", "2025-04-01"), ("2025-04-01", "2025-07-01"),
+                               ("2025-07-01", "2025-10-01"), ("2025-10-01", "2026-01-01"),
+                               ("2026-01-01", "2026-02-01")]:
+                rows = request(query=f"?start={start}T00:00:00Z&end={end}T00:00:00Z"
+                                     f"&startDate={start}&endDate={end}&q=Outlook+monthly")
+                assert all(row["details"]["when"]["timezone"] == "America/Los_Angeles" for row in rows)
+                starts.extend(row["start"][:16] for row in rows)
+            assert starts == [
+                "2025-01-15T16:00", "2025-02-19T16:00", "2025-03-19T15:00", "2025-04-16T15:00",
+                "2025-05-21T15:00", "2025-06-18T15:00", "2025-07-16T15:00", "2025-08-20T15:00",
+                "2025-09-17T15:00", "2025-10-15T15:00", "2025-11-19T16:00", "2025-12-17T16:00",
+            ]
+        if eastern:
             assert "Eastern Standard Time" not in exported
             occurrences = request(query="?start=2026-03-01T00:00:00Z&end=2026-04-15T00:00:00Z"
                                   "&startDate=2026-03-01&endDate=2026-04-15&q=Outlook+zone")
@@ -401,7 +435,7 @@ def provider_exports():
 def provider_replay():
     ready()
     receipts = json.loads((ROOT / "provider-receipts.json").read_text())
-    assert len(receipts) == 3
+    assert len(receipts) == 4
     for receipt in receipts:
         payload, key = receipt["payload"], receipt["key"]
         assert request(payload, path="import", key=key) == {"applied": 1}
