@@ -357,6 +357,7 @@ dry_run() {
     # Even one extra byte in the published notices must fail the signed asset digest.
     cp -R "$out/package" "$work/altered"
     printf '\n' >>"$work/altered/THIRD-PARTY-NOTICES.txt"
+    volume "$work/altered" ro
     status=0
     py tools/package.py verify --require-frontend-notices --package "$work/altered" \
         --public-key "$out/publisher.pem" >"$work/altered.log" 2>&1 || status=$?
