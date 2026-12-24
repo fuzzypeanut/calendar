@@ -13,13 +13,13 @@
 #       OUT/ARCH.oci.tar, .notices.tar, .vulnerabilities.json and .main.js. The AMD64 job also generates
 #       OUT/frontend/ for the shared browser bundle. Run once per architecture, natively.
 #   stage ARTIFACTS VERSION SERIAL OUT
-#       From both architectures' outputs in ARTIFACTS: merge one image index tagged VERSION, push it by digest with
+#       From the selected architectures' outputs in ARTIFACTS: merge one image index tagged VERSION, push it by digest with
 #       its referrers, compare the frontend builds, sign the package (tools/package.py), verify it, and write the signed
 #       source tree OUT/site (tools/release.py source) and the package files OUT/package.
 #   resign PREVIOUS SERIAL OUT
 #       Re-sign the source tree in PREVIOUS with a new serial and expiry; OUT/site is the new tree.
 #   mirror OUT
-#       Copy the pushed image (both architectures) from the registry into OUT/site, making it a complete offline
+#       Copy the pushed image (all included architectures) from the registry into OUT/site, making it a complete offline
 #       copy that a local directory source serves without registry access.
 #   dry-run ARTIFACTS N OUT
 #       CI only: stage releases VERSION.ci.N and VERSION.ci.N+1 (VERSION from manifest.template.json) with test-only
@@ -82,8 +82,8 @@ exceptions() {
     done <tools/trivy-exceptions.txt
 }
 
-# The browser module is shared across architectures. Build it natively on both runners,
-# and collect its notices once. Stage compares the bytes before publishing either image.
+# The browser module is shared across architectures. Build it natively on each selected runner,
+# and collect its notices once. For two architectures, stage compares the bytes before publication.
 frontend() {
     local root=$work/browser
     docker buildx build --builder "$builder" --platform "linux/$arch" --file "$source/Web.Dockerfile" \
@@ -216,9 +216,20 @@ print(json.dumps({"pluginId": manifest["id"], "name": manifest["name"], "version
         "$out/package" "$keys/publisher.key" "$keys/index.key"
 }
 
+# A missing artifact never changes which native platforms are required.
+scope=()
+case "${FP_RELEASE_ARCHITECTURES-amd64,arm64}" in
+    amd64,arm64) architectures=(amd64 arm64) ;;
+    amd64) architectures=(amd64); scope=(--amd64-only) ;;
+    *) fail 'FP_RELEASE_ARCHITECTURES must be amd64 or amd64,arm64.' ;;
+esac
+
 stage() {
     [[ $# == 4 && "$3" =~ ^[1-9][0-9]*$ ]] || fail 'Usage: release.sh stage ARTIFACTS VERSION SERIAL OUT'
     local artifacts version=$2 serial=$3 repository push digest arch previous=() hosts=() host
+    if (( ${#architectures[@]} == 1 )) && [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-(dev|ci)\.[0-9]+(\.ci\.[0-9]+)?$ ]]; then
+        fail 'Single-architecture staging is limited to development and CI versions.'
+    fi
     artifacts=$(realpath "$1")
     mkdir -p "$4"
     out=$(realpath "$4")
@@ -227,17 +238,21 @@ stage() {
     keys publisher.key index.key
     repository=$image_repository
     push=${FP_PUSH_REPOSITORY:-$repository}
-    for arch in amd64 arm64; do
+    local -a archives=()
+    for arch in "${architectures[@]}"; do
+        archives+=("$artifacts/$arch.oci.tar")
         for file in oci.tar notices.tar vulnerabilities.json main.js; do
             [[ -s "$artifacts/$arch.$file" ]] || fail "Missing $arch.$file in $artifacts"
         done
     done
 
-    cmp "$artifacts/amd64.main.js" "$artifacts/arm64.main.js" || fail 'The frontend builds differ'
+    if (( ${#architectures[@]} > 1 )); then
+        cmp "$artifacts/amd64.main.js" "$artifacts/arm64.main.js" || fail 'The frontend builds differ'
+    fi
     py -c 'from tools.package import verify_frontend; import sys; verify_frontend(sys.argv[1])' "$artifacts/frontend"
 
-    say "Merging both architectures into one image index ($version)"
-    digest=$(py tools/release.py merge "$artifacts/amd64.oci.tar" "$artifacts/arm64.oci.tar" "$out/layout" "$version")
+    say "Building the image index for ${architectures[*]} ($version)"
+    digest=$(py tools/release.py "${scope[@]}" merge "${archives[@]}" "$out/layout" "$version")
     printf '%s %s\n' "$push" "$digest" >"$out/image.txt"
     say "Pushing $push:$version ($digest) with its notice and Trivy referrers"
     if absent "$push:$version" "$digest"; then
@@ -257,10 +272,10 @@ stage() {
         # shellcheck disable=SC2046
         (cd "$artifacts" && oras attach $(plain --plain-http) --artifact-type "$type" \
             --annotation "org.fuzzypeanut.platform=linux/$arch" "$push@$digest" "$file" >/dev/null)
-    done < <(py tools/release.py referrers --missing "$out/referrers.json")
+    done < <(py tools/release.py "${scope[@]}" referrers --missing "$out/referrers.json")
     # shellcheck disable=SC2046
     oras discover $(plain --plain-http) --format json "$push@$digest" >"$out/referrers.json"
-    py tools/release.py referrers "$out/referrers.json"
+    py tools/release.py "${scope[@]}" referrers "$out/referrers.json"
 
     bash tools/contacts-contract.sh >"$out/contact-suggestions.openapi.json"
 
@@ -281,7 +296,7 @@ stage() {
         previous=(--previous "$before")
     fi
     for host in ${FP_SOURCE_HOSTS:-}; do hosts+=(--host "$host"); done
-    py tools/release.py source --site "$out/site" --package "$out/package" --layout "$out/layout" --serial "$serial" \
+    py tools/release.py "${scope[@]}" source --site "$out/site" --package "$out/package" --layout "$out/layout" --serial "$serial" \
         --index-key "$keys/index.key" --days "${FP_SOURCE_DAYS:-30}" --name "$(basename "$repository")" \
         "${previous[@]}" "${hosts[@]}"
     operator_values >"$out/operator.json"
@@ -344,8 +359,10 @@ dry_run() {
     cp "$artifacts/amd64.oci.tar" "$work/incomplete/"
     tar -cf "$work/incomplete/amd64.notices.tar" LICENSE NOTICE THIRD_PARTY_LICENSES.md
     status=0
-    (volume "$work/incomplete"; py tools/release.py merge "$work/incomplete/amd64.oci.tar" \
-        "$work/incomplete/arm64.oci.tar" "$work/incomplete/layout" test) >"$work/incomplete.log" 2>&1 || status=$?
+    local -a incomplete=("$work/incomplete/amd64.oci.tar")
+    if (( ${#architectures[@]} > 1 )); then incomplete+=("$work/incomplete/arm64.oci.tar"); fi
+    (volume "$work/incomplete"; py tools/release.py "${scope[@]}" merge "${incomplete[@]}" \
+        "$work/incomplete/layout" test) >"$work/incomplete.log" 2>&1 || status=$?
     [[ $status != 0 ]] && grep -q 'amd64: notice referrer missing' "$work/incomplete.log" ||
         { cat "$work/incomplete.log"; fail 'Expected refusal of incomplete notices'; }
     say 'PASS an incomplete notice referrer is refused'
