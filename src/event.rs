@@ -297,6 +297,26 @@ mod tests {
     }
 
     #[test]
+    fn timed_until_skips_only_unusable_terminal_dates() {
+        for (start, end, cutoff, expected) in [
+            ("02:30", "03:30", "2025-03-09", "20250308T073000Z"),
+            ("01:30", "02:30", "2025-03-09", "20250308T063000Z"),
+            ("01:30", "03:30", "2025-03-09", "20250309T063000Z"),
+            ("02:30", "03:30", "2025-03-10", "20250310T063000Z"),
+        ] {
+            let details: Details = serde_json::from_value(serde_json::json!({
+                "title": "Clock change", "description": "", "location": "",
+                "when":{"kind":"timed", "timezone":"America/New_York",
+                        "start":format!("2025-03-02T{start}:00"), "end":format!("2025-03-02T{end}:00")},
+                "repeat":{"frequency":"weekly", "interval":1, "end":{"kind":"date","date":cutoff}}
+            }))
+            .unwrap();
+            let rule = details.mail_rule().ok().flatten().unwrap();
+            assert!(rule.ends_with(&format!(";UNTIL={expected}")), "{rule}");
+        }
+    }
+
+    #[test]
     fn all_day_events_keep_exclusive_dates_independent_of_dst() {
         let details: Details = serde_json::from_value(serde_json::json!({
             "title": "Trip", "description": "", "location": "",
@@ -338,9 +358,19 @@ impl Details {
             RepeatEnd::Never => {}
             RepeatEnd::Count { count } => rule.push_str(&format!(";COUNT={count}")),
             RepeatEnd::Date { date } => {
-                let end = match self.on_date(date).map_err(|_| crate::INVALID)?.time_bounds().map_err(|_| crate::INVALID)? {
-                    Bounds::AllDay(day, _) => day.format("%Y%m%d").to_string(),
-                    Bounds::Timed(start, _) => start.format("%Y%m%dT%H%M%SZ").to_string(),
+                // An inclusive date can fall in a clock gap, even on a day
+                // outside BYDAY. Expansion skips a missing start or end.
+                // Move only the wire cutoff back to the last usable day.
+                let mut day = date;
+                let end = loop {
+                    match self.on_date(day).and_then(|event| event.time_bounds()) {
+                        Ok(Bounds::AllDay(day, _)) => break day.format("%Y%m%d").to_string(),
+                        Ok(Bounds::Timed(start, _)) => break start.format("%Y%m%dT%H%M%SZ").to_string(),
+                        Err(InvalidEvent::NonexistentLocalTime) if day > self.date() => {
+                            day = day.pred_opt().ok_or(crate::INVALID)?;
+                        }
+                        Err(_) => return Err(crate::INVALID),
+                    }
                 };
                 rule.push_str(&format!(";UNTIL={end}"));
             }

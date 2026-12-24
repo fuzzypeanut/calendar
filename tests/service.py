@@ -445,8 +445,34 @@ def provider_replay():
     print("PASS provider imports replay after restart without creating or revising events")
 
 
+def gap_cutoff():
+    # On the final Sunday 02:30 never happens in New York. A date cutoff
+    # must not prevent exporting the entire calendar or add another Sunday.
+    uid = "spring-gap@example.test"
+    source = "\r\n".join([
+        "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Google Inc//Google Calendar 70.9054//EN",
+        "BEGIN:VEVENT", "UID:" + uid, "DTSTAMP:20250101T000000Z", "SUMMARY:Spring gap cutoff",
+        "DTSTART;TZID=America/New_York:20250302T023000", "DTEND;TZID=America/New_York:20250302T033000",
+        "RRULE:FREQ=WEEKLY;UNTIL=20250309T063000Z;BYDAY=SU", "END:VEVENT", "END:VCALENDAR", "",
+    ])
+    item, = request(dict(ics=source), path="import/preview")["items"]
+    assert item["uid"] == uid and item["existing"] is None
+    assert request(dict(ics=source, decisions={uid: {"action": "create"}}), path="import") == {"applied": 1}
+    exported = request(path="export")
+    event, = [block.split("END:VEVENT", 1)[0] for block in exported.split("BEGIN:VEVENT") if "UID:" + uid in block]
+    assert "UNTIL=20250308T073000Z" in event and "BYDAY=SU" in event
+    copy = "spring-copy@example.test"
+    packet = source.split("BEGIN:VEVENT")[0] + "BEGIN:VEVENT" + event.replace(uid, copy) + "END:VEVENT\r\nEND:VCALENDAR\r\n"
+    assert request(dict(ics=packet, decisions={copy: {"action": "create"}}), path="import") == {"applied": 1}
+    rows = request(query="?start=2025-03-01T00:00:00Z&end=2025-03-24T00:00:00Z"
+                         "&startDate=2025-03-01&endDate=2025-03-24&q=Spring+gap+cutoff")
+    assert [row["start"][:16] for row in rows] == ["2025-03-02T07:30"] * 2
+    print("PASS export and reimport skip a nonexistent time on the inclusive cutoff date")
+
+
 def interchange():
     provider_exports()
+    gap_cutoff()
     uid = "import-round-trip@example.test"
     packet = "\r\n".join([
         "BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//Calendar fixture//EN",
