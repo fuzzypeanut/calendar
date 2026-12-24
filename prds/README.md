@@ -5,7 +5,6 @@ Product requirements for Calendar. They were moved here from the [platform repos
 ## Open
 
 - [0056 Google Calendar and Outlook Calendar migration](Todo/0056-calendar-provider-migration.md)
-- [0057 Enterprise Calendar resource booking](Todo/0057-calendar-resource-booking.md)
 - [0070 Calendar: settings levels](Todo/0070-calendar-settings-levels.md)
 
 ## Done
@@ -14,6 +13,7 @@ Product requirements for Calendar. They were moved here from the [platform repos
 - [0012-3 Calendar increment 3: plan with others](Done/0012-3-calendar-plan-with-others.md)
 - [0012-4 Calendar increment 4: interoperate](Done/0012-4-calendar-interoperate.md)
 - [0012 Native Calendar](Done/0012-calendar-proposal.md)
+- [0057 Enterprise Calendar resource booking](Done/0057-calendar-resource-booking.md)
 
 ## Conventions
 

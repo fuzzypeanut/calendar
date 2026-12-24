@@ -29,7 +29,7 @@ Further Calendar feature development is frozen following integration.
 | Shared-calendar CalDAV writes | Implemented for Calendar `1.0.0-dev.14` and verified by the service suite on CI (see [the slice](#shared-calendar-caldav-writes-slice)). Signing the release, owner-dev rollout, and signed Compose and Restricted K3s qualification remain open. |
 | Durable reminders | Use a future qualified shared notification capability. Calendar currently supports local reminders while its workspace is open. |
 | Google and Microsoft migration | [Separate provider migration PRD](../Todo/0056-calendar-provider-migration.md). |
-| Enterprise resource booking | [Separate resource booking PRD](../Todo/0057-calendar-resource-booking.md). |
+| Enterprise resource booking | [Separate resource booking PRD](0057-calendar-resource-booking.md). |
 | Production release | Complete production, recovery, accessibility, security and interoperability qualification before release. |
 
 ### Shared-calendar CalDAV writes slice
