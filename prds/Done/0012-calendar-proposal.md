@@ -53,7 +53,7 @@ Record correctness fixtures for spring and fall DST, calendar-day semantics, rec
 
 ## Owner amendments and qualification conditions
 
-Use Svelte, strict TypeScript and the shared design system, a Rust backend and an application-owned PostgreSQL database. Lower-level rendering and recurrence libraries require suitable licenses. Use Docker for development and verification and qualify Compose and Helm as peers. Use unique isolated project, network, container and volume names. Keep any shared contract changes independently reviewable. Track [Google Calendar and Outlook migration](../Todo/0056-calendar-provider-migration.md) and [enterprise resource booking](0057-calendar-resource-booking.md) separately.
+Use Svelte, strict TypeScript and the shared design system, a Rust backend and an application-owned PostgreSQL database. Lower-level rendering and recurrence libraries require suitable licenses. Use Docker for development and verification and qualify Compose and Helm as peers. Use unique isolated project, network, container and volume names. Keep any shared contract changes independently reviewable. Track [Google Calendar and Outlook migration](0056-calendar-provider-migration.md) and [enterprise resource booking](0057-calendar-resource-booking.md) separately.
 
 | Owner requirement | Acceptance evidence |
 |---|---|
