@@ -465,6 +465,7 @@ dependencies = [
  "sqlx",
  "tokio",
  "uuid",
+ "windows-zones",
 ]
 
 [[package]]
@@ -2530,6 +2531,12 @@ dependencies = [
  "windows_x86_64_gnullvm 0.52.6",
  "windows_x86_64_msvc 0.52.6",
 ]
+
+[[package]]
+name = "windows-zones"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b63ae84175a43edc6003f35141cdad049cf63e932a6a9264ed694bd008269358"
 
 [[package]]
 name = "windows_aarch64_gnullvm"

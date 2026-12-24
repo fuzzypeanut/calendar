@@ -4,7 +4,7 @@
   "name": "Calendar",
   "description": "Personal scheduling with timed and all-day events.",
   "publisher": "org.fuzzypeanut",
-  "version": "1.0.0-dev.18",
+  "version": "1.0.0-dev.19",
   "license": "Apache-2.0",
   "category": "application",
   "platform": ">=1.0.0 <2.0.0",

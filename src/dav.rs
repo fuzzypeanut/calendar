@@ -323,7 +323,7 @@ async fn write(
     if if_match.is_some() && if_none.is_some() { return Err(INVALID); }
 
     let event = if method == Method::PUT {
-        let mut events = import::parse(std::str::from_utf8(&body).map_err(|_| INVALID)?,false)?;
+        let mut events = import::parse(std::str::from_utf8(&body).map_err(|_| INVALID)?,import::Source::CalDav)?;
         if events.len() != 1 { return Err(INVALID); }
         events.pop()
     } else {

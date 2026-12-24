@@ -14,4 +14,4 @@ An authorized migration preview must identify supported calendars, records that 
 
 Docker verification on AMD64 passed with the platform pinned at `1cddcf95062e730f78f2f335af845c3700c6186f`. The command `bash tests/compat.sh pinned service` exercised the native service, including replay after a restart, against PostgreSQL, Authorization and Audit. The command `docker build --target browser -f Web.Dockerfile .` checked and built the module and ran Chromium with a Shell request fixture. The final module also passed `tests/manifest.sh` against the pinned platform.
 
-Qualification against representative real exports remains open. Windows timezone identifiers remain unsupported. There is no direct provider connection.
+Qualification against representative real exports remains open. File imports accept recognized Windows timezone names without conflicting or file-defined rules. Outlook exports with embedded Windows timezone definitions remain open. There is no direct provider connection.
