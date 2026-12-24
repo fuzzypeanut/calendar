@@ -159,6 +159,13 @@ def exercise():
     print("PASS closure preserves reservations and owner cancellation releases all future dates once")
 
 
+def reading():
+    now = datetime.now(timezone.utc)
+    slots = busy(sys.argv[2], now, now + timedelta(days=20), actor=OTHER)
+    assert slots and all(set(slot) == {"start", "end"} for slot in slots), slots
+    print("PASS availability sees committed busy times while another transaction holds the resource for closure")
+
+
 def withdrawn():
     manage(expected=403)
     assert request(path="resources")
@@ -166,4 +173,4 @@ def withdrawn():
 
 
 if __name__ == "__main__":
-    {"exercise":exercise, "withdrawn":withdrawn}[sys.argv[1]]()
+    {"exercise":exercise, "reading":reading, "withdrawn":withdrawn}[sys.argv[1]]()
