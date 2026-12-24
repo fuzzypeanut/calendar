@@ -60,7 +60,8 @@ try {
     if (method !== 'GET') headers['Idempotency-Key'] = key
     const response = await context.request.fetch(`${origin}/api/v1/plugins/${plugin.pluginId}${path}`, {method, data, headers})
     assert.ok(expected.includes(response.status()), `${method} ${path}: ${response.status()} ${await response.text()}`)
-    return response.json()
+    // A denied Gateway route may have an empty response body.
+    if (response.ok()) return response.json()
   }
   const kept = {id: randomUUID(), name: 'Kept across the reinstall', color: '#23716c'}
   // Calendar takes the new calendar's ID as its Idempotency-Key.
