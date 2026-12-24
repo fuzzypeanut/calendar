@@ -5,6 +5,10 @@ The [service and browser tests](https://github.com/fuzzypeanut/calendar/actions/
 and [signed upgrade and installation checks](https://github.com/fuzzypeanut/calendar/actions/runs/51516018715)
 passed on AMD64 and ARM64. Local AMD64 checks also exercised the signed plugin in Compose and Restricted K3s.
 
+[Calendar #15](https://github.com/fuzzypeanut/calendar/pull/15) covers reading availability without waiting on a booking writer.
+
+**Open owner decision.** Should a resource manager be able to limit how much time one member can reserve? Current limits apply per reservation, so one member can fill the entire booking window with separate reservations.
+
 This follow-up is outside native Calendar increments 1–4. Its scope is scheduling organization-managed rooms and equipment through Calendar.
 
 Qualification must demonstrate authorized resource discovery and booking, conflict handling under simultaneous booking attempts, cancellation and revision handling, applicable policies for recurring slots, bounded availability disclosure and organization isolation. Resource policy and identity ownership require an explicit design before implementation.
