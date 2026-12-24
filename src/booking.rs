@@ -320,15 +320,18 @@ pub(crate) async fn availability(
     {
         return Err(INVALID);
     }
+    // Read the publication policy and slots from the same committed snapshot.
+    // A writer can be waiting for Authorization while it holds the resource lock.
     let mut tx = app.db.begin().await?;
-    sqlx::query(
-        "SELECT 1 FROM calendar_resources WHERE organization_id=$1 AND id=$2 AND open FOR SHARE",
-    )
-    .bind(&who.organization_id)
-    .bind(range.resource_id)
-    .fetch_optional(&mut *tx)
-    .await?
-    .ok_or(HIDDEN)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT 1 FROM calendar_resources WHERE organization_id=$1 AND id=$2 AND open")
+        .bind(&who.organization_id)
+        .bind(range.resource_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(HIDDEN)?;
     let rows: Vec<Slot> = sqlx::query_as(
         "SELECT greatest(starts_at,$3) AS start, least(ends_at,$4) AS \"end\"
          FROM calendar_booking_slots WHERE organization_id=$1 AND resource_id=$2

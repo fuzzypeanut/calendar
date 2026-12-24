@@ -119,6 +119,18 @@ SQL
     then
         echo 'PASS real platform Audit delivery after outage and restart, with actor attribution and metadata only'
         fixture booking exercise
+        # Hold an uncommitted closure across the read. The returned ID is the
+        # synchronization point, so this does not depend on a timing delay.
+        coproc closure {
+            compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_r PGPASSWORD="$(cat /fixture/second-runtime)"
+                exec psql -XqAt -v ON_ERROR_STOP=1 -d fp_calendar'
+        }
+        writer=$closure_PID
+        printf "%s\n" "BEGIN;" "UPDATE calendar_resources SET open=false WHERE organization_id='calendar-test' AND name='Private room' AND open RETURNING id;" >&"${closure[1]}"
+        read -r -t 15 room <&"${closure[0]}"
+        fixture booking reading "$room"
+        printf 'ROLLBACK;\n\\q\n' >&"${closure[1]}"
+        wait "$writer"
         if [[ "${CALENDAR_INCREMENT_TWO:-0}" == 1 ]]; then
             fixture increment-two
             if [[ "${CALENDAR_GROUP_TEST:-0}" == 1 ]]; then
