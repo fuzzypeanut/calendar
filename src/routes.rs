@@ -104,6 +104,7 @@ pub(crate) async fn availability(
     if range.q.is_some() {
         return Err(INVALID);
     }
+    let personal = range.calendar_id.is_none().then_some((range.start, range.end));
     let events = visible_range(&app, &who, range).await?;
     let mut intervals = Vec::new();
     for event in events {
@@ -116,6 +117,17 @@ pub(crate) async fn availability(
                 Bounds::AllDay(start, end) => BusySlot::AllDay { start, end },
             },
         );
+    }
+    // Reservations belong only to this member, never to a shared calendar.
+    if let Some((start, end)) = personal {
+        let booked: Vec<(DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+            "SELECT s.starts_at,s.ends_at FROM calendar_bookings b JOIN calendar_booking_slots s
+             ON (b.organization_id,b.resource_id,b.id)=(s.organization_id,s.resource_id,s.booking_id)
+             WHERE b.organization_id=$1 AND b.actor_id=$2 AND s.ends_at > $3 AND s.starts_at < $4
+             ORDER BY s.starts_at LIMIT 2001"
+        ).bind(&who.organization_id).bind(who.sub).bind(start).bind(end).fetch_all(&app.db).await?;
+        if intervals.len() + booked.len() > 2000 { return Err(RESULT_LIMIT); }
+        intervals.extend(booked.into_iter().map(|(start, end)| BusySlot::Timed {start, end}));
     }
     Ok(Json(intervals))
 }

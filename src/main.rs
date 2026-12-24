@@ -1,4 +1,5 @@
 mod audit;
+mod booking;
 mod calendars;
 mod dav;
 mod event;
@@ -115,6 +116,12 @@ async fn actor(app: &App, headers: &HeaderMap) -> Result<Claims, Fault> {
 }
 
 async fn authenticate(app: &App, headers: &HeaderMap, device: bool) -> Result<Claims, Fault> {
+    route_actor(app, headers, device, ACTION, "personal").await
+}
+
+async fn route_actor(
+    app: &App, headers: &HeaderMap, device: bool, action: &str, route: &str,
+) -> Result<Claims, Fault> {
     let mut auth = headers.get_all(header::AUTHORIZATION).iter();
     let token = auth
         .next()
@@ -142,13 +149,13 @@ async fn authenticate(app: &App, headers: &HeaderMap, device: bool) -> Result<Cl
         organization_id: claims.organization_id.clone(),
         owner: PLUGIN.into(),
         resource_type: "platform.route".into(),
-        id: "personal".into(),
+        id: route.into(),
         capability_version: "1.0.0".into(),
     };
     // The Authorization authority validates the signature and exact claims of this same proof.
     match app
         .authorization
-        .authorization(ACTION, &resource, token)
+        .authorization(action, &resource, token)
         .await
     {
         Ok(true) => {
@@ -261,6 +268,10 @@ async fn main() -> Result<()> {
     tokio::spawn(subscriptions::run(state.clone()));
     let app = Router::new()
         .route(PATH, get(routes::list).post(routes::change))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/resources", get(booking::discover))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/resources/availability", get(booking::availability))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/admin/resources", get(booking::catalog).post(booking::manage))
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/bookings", get(booking::mine).post(booking::reserve))
         .route(
             "/api/v1/plugins/org.fuzzypeanut.calendar/calendars",
             get(calendars::list).post(calendars::create),

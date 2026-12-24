@@ -18,7 +18,15 @@ export type Details = { title: string; description: string; location: string; wh
   availability?: 'busy' | 'free'; status?: 'confirmed' | 'tentative'; visibility?: Visibility;
   attendees?: Attendee[]; reminders?: number[] }
 export type Attendee = { email: string; role: 'required' | 'optional'; accountId?: string }
-export type Event = { id: string; revision: number; start: string | null; end: string | null; details: Details; occurrence?: string; seriesDetails?: Details; editable?: boolean }
+export type ResourceSchedule = {
+  start: string; end: string; timezone: string; startFold: Fold; endFold: Fold
+  frequency: 'once' | 'daily' | 'weekly'; count: number
+}
+export type Reservation = {
+  canReschedule: boolean; canCancel: boolean
+  id: string; revision: number; resourceId: string; name: string; start: string; end: string; schedule: ResourceSchedule
+}
+export type Event = { booking?: Reservation; id: string; revision: number; start: string | null; end: string | null; details: Details; occurrence?: string; seriesDetails?: Details; editable?: boolean }
 
 export const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
 const dates = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' })

@@ -37,8 +37,10 @@ trap cleanup EXIT
 docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/deploy/tests:/tests:ro" \
     --entrypoint sh "$postgres" /tests/make-fixtures.sh
 fixture() {
+    local script=service
+    if [[ "$1" == booking ]]; then script=resource_booking; shift; fi
     docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" \
-        -v "$PWD/tests:/tests:ro" "$python" python -B /tests/service.py "$@"
+        -v "$PWD/tests:/tests:ro" "$python" python -B "/tests/$script.py" "$@"
 }
 compose up -d --wait postgres
 fixture prepare
@@ -116,6 +118,7 @@ AND payload::text NOT LIKE '%Private%' AND payload::text NOT LIKE '%Confidential
 SQL
     then
         echo 'PASS real platform Audit delivery after outage and restart, with actor attribution and metadata only'
+        fixture booking exercise
         if [[ "${CALENDAR_INCREMENT_TWO:-0}" == 1 ]]; then
             fixture increment-two
             if [[ "${CALENDAR_GROUP_TEST:-0}" == 1 ]]; then
@@ -123,6 +126,7 @@ SQL
                 if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav-group-write; fi
                 command_as_migrator authorization "$authorization" install-policy calendar-test calendar-test 1 /fixture/policy-withdrawn
                 fixture group-withdrawn
+                fixture booking withdrawn
                 if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav-group-withdrawn; fi
             fi
         fi
@@ -208,6 +212,23 @@ SQL
             [[ "$delivered" == 3 ]]
             echo 'PASS platform Audit attributes shared-calendar CalDAV create, update and delete to the editor'
         fi
+        booking_audited=0
+        for _ in $(seq 1 20); do
+            booking_audited=$(compose exec -T postgres sh -ec 'export PGUSER=fp_audit_runtime PGPASSWORD="$(cat /fixture/third-runtime)"
+                exec psql -XAt -v ON_ERROR_STOP=1 -v target="$(cat /fixture/booking-id)" -d fp_audit' <<'SQL'
+SELECT count(*) FROM audit_record
+WHERE organization='calendar-test' AND payload->>'target'=:'target'
+AND payload->>'actorId'='bffffa2f-48e8-4113-9d7c-d0c24c34b64e'
+AND payload->>'action' IN ('org.fuzzypeanut.calendar.booking.create','org.fuzzypeanut.calendar.booking.update',
+    'org.fuzzypeanut.calendar.booking.delete')
+AND payload::text NOT LIKE '%Private room%' AND NOT (payload ?| ARRAY['schedule','start','name','resourceId']);
+SQL
+)
+            if [[ "$booking_audited" == 3 ]]; then break; fi
+            sleep 1
+        done
+        [[ "$booking_audited" == 3 ]]
+        echo 'PASS one metadata-only booking Audit entry per committed create, reschedule and cancellation'
         exit 0
     fi
     sleep 1

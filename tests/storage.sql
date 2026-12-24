@@ -11,6 +11,7 @@
 \ir ../migrations/0010_icalendar_uids.sql
 \ir ../migrations/0011_calendar_subscriptions.sql
 \ir ../migrations/0012_caldav_resource_names.sql
+\ir ../migrations/0013_resource_booking.sql
 
 INSERT INTO calendar_events (organization_id, owner_id, id, details, timed)
 SELECT organization, owner, gen_random_uuid(), '{}', tstzrange(start_time, start_time + interval '1 hour')

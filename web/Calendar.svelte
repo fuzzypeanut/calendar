@@ -11,6 +11,7 @@
   import Invitations from './Invitations.svelte'
   import ImportCalendar from './ImportCalendar.svelte'
   import Subscriptions from './Subscriptions.svelte'
+  import Resources from './Resources.svelte'
   import ConnectedDevices from './ConnectedDevices.svelte'
   import MailScheduling from './MailScheduling.svelte'
   import RepeatEditor from './RepeatEditor.svelte'
@@ -18,7 +19,7 @@
   import type { Context } from './main'
   import {
     addDays, dateKey, days, interval, isAmbiguous, midnight, monthStart, moveMonth,
-    overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type View
+    overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
   } from './dates'
 
   type Preferences = {start: number; end: number; showTime: boolean}
@@ -252,6 +253,21 @@
   let visibleDays = $derived(days(range.start, range.count))
   let miniDays = $derived(days(weekStart(monthStart(selected)), 42))
   let entries = $state<Event[]>([])
+  let reservations = $state<Reservation[]>([])
+  let booking = $state<Reservation>()
+  let bookingOpen = $state(false)
+  let reservationError = $state(false)
+
+  function reservationEntry(item: Reservation): Event {
+    return {
+      id: item.id, revision: item.revision, start: item.start, end: item.end, editable: false, booking: item,
+      details: {
+        title: 'Reserved · ' + item.name, description: '', location: item.name,
+        when: {kind: 'timed', start: item.start, end: item.end, timezone: 'UTC',
+          startFold: 'earlier', endFold: 'earlier'}
+      }
+    }
+  }
   let calendars = $state<Calendar[]>([])
   let hidden = $state<string[]>([])
   let calendarEditor = $state(false)
@@ -267,7 +283,9 @@
   let calendarIdentity = ''
   let calendarSaving = $state(false)
   let calendarRefresh = $state(0)
-  let displayed = $derived(entries.filter(event => !hidden.includes(event.details.calendarId ?? '')))
+  const held = $derived(reservations.map(reservationEntry))
+  let displayed = $derived([...entries.filter(event => !hidden.includes(event.details.calendarId ?? '')),
+    ...held.filter(event => !hidden.includes('') && event.details.title.toLowerCase().includes(search.trim().toLowerCase()))])
   let calendarNames = $derived(new Map(calendars.map(calendar => [calendar.id, calendar])))
   let eventsByDay = $derived.by(() => new Map(visibleDays.map(day => [day, displayed.filter(event => overlaps(event, day))])))
   let loading = $state(false)
@@ -305,6 +323,21 @@
       failure => { if (current) error = message(failure) }
     ).finally(() => { if (current) loading = false })
     return () => { current = false }
+  })
+
+  $effect(() => {
+    void revision
+    const controller = new AbortController()
+    const query = new URLSearchParams({
+      start: midnight(range.start).toISOString(), end: midnight(range.end).toISOString()
+    })
+    reservations = []
+    reservationError = false
+    context.request<Reservation[]>('/bookings?' + query, {signal: controller.signal}).then(
+      items => { if (!controller.signal.aborted) reservations = items },
+      () => { if (!controller.signal.aborted) reservationError = true }
+    )
+    return () => controller.abort()
   })
 
   $effect(() => {
@@ -400,6 +433,11 @@
   })
 
   function edit(event: Event) {
+    if (event.booking) {
+      booking = event.booking
+      bookingOpen = true
+      return
+    }
     if (event.editable === false) {
       viewing = event
       viewOpen = true
@@ -582,6 +620,9 @@
     <Button variant="tertiary" onclick={() => { calendarOptions = false; assistance = true }}>
       <Icon name="meeting" /> Find a meeting time
     </Button>
+    <Button variant="tertiary" onclick={() => { calendarOptions = false; booking = undefined; bookingOpen = true }}>
+      <Icon name="room" /> Rooms and equipment
+    </Button>
   </nav>
       <div class="mini-title">
         <strong>{monthLabel.format(midnight(selected))}</strong>
@@ -659,6 +700,9 @@
       <div class="mobile-create">{@render newEvent()}</div>
     </header>
     {#if error}<div role="alert" class="fp-status error" data-kind="error">{error} <Button onclick={() => revision++}>Reload</Button></div>{/if}
+    {#if reservationError}<div role="alert" class="fp-status" data-kind="error">
+      Reservations could not be loaded. <Button onclick={() => revision++}>Reload reservations</Button>
+    </div>{/if}
     {#if loading}<p class="loading" role="status">Loading events…</p>{/if}
     {#if view === 'month'}
       <div class="month">
@@ -749,6 +793,12 @@
 {/if}
 {#if invitationInbox}<Invitations {context} bind:open={invitationInbox} changed={() => revision++} />{/if}
 
+{#if bookingOpen}
+  <Resources {context} {booking} {selected} bind:open={bookingOpen} changed={day => {
+    if (day) { selected = day; search = ''; hidden = hidden.filter(id => id !== '') }
+    revision++
+  }} />
+{/if}
 {#if subscriptionsOpen}<Subscriptions {context} bind:open={subscriptionsOpen} changed={() => {revision++; calendarRefresh++}} />{/if}
 {#if importOpen}<ImportCalendar {context} {calendars} bind:open={importOpen} changed={() => revision++} />{/if}
 

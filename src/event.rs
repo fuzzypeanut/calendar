@@ -89,7 +89,7 @@ enum Schedule {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-enum Fold {
+pub(crate) enum Fold {
     #[default]
     Earlier,
     Later,
@@ -257,7 +257,7 @@ fn ordered<T: Ord>(start: T, end: T) -> Result<(), InvalidEvent> {
     Ok(())
 }
 
-fn instant(local: NaiveDateTime, timezone: Tz, fold: &Fold) -> Result<DateTime<Utc>, InvalidEvent> {
+pub(crate) fn instant(local: NaiveDateTime, timezone: Tz, fold: &Fold) -> Result<DateTime<Utc>, InvalidEvent> {
     use chrono::TimeZone;
     let result = timezone.from_local_datetime(&local);
     match fold {
