@@ -330,6 +330,11 @@ def provider_exports():
         ], ["DTSTART;TZID=America/New_York:20260302T090000", "RECURRENCE-ID;TZID=America/New_York:20260316T090000",
             "DTSTART:20260316T150000Z", "SUMMARY:Moved meeting"]),
         ("-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN", [
+            "BEGIN:VTIMEZONE", "TZID:Eastern Standard Time",
+            "BEGIN:STANDARD", "DTSTART:16011104T020000", "RRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11",
+            "TZOFFSETFROM:-0400", "TZOFFSETTO:-0500", "END:STANDARD",
+            "BEGIN:DAYLIGHT", "DTSTART:16010311T020000", "RRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3",
+            "TZOFFSETFROM:-0500", "TZOFFSETTO:-0400", "END:DAYLIGHT", "END:VTIMEZONE",
             "BEGIN:VEVENT", "UID:outlook-zone@example.test", "DTSTAMP:20260201T120000Z",
             "SUMMARY:Outlook zone", 'DTSTART;TZID="Eastern Standard Time":20260302T090000',
             "DTEND;TZID=Eastern Standard Time:20260302T100000",
@@ -350,9 +355,16 @@ def provider_exports():
             request(dict(ics=unsupported), path="import/preview", expected=422)
         windows = "Eastern Standard Time" in ics
         if windows:
-            invalid = ics.replace("Eastern Standard Time", "Unrecognized Standard Time")
-            request(dict(ics=invalid), path="import/preview", expected=422)
-            request(dict(ics=invalid, decisions={uid: {"action": "create"}}), path="import", expected=422)
+            # A fixed March 8 agrees with New York in 2026 but shifts the spring transition in 2027.
+            later_conflict = ics.replace("BYDAY=2SU", "BYMONTHDAY=8").replace("16010311", "16010308")
+            for invalid in [
+                ics.replace("Eastern Standard Time", "Unrecognized Standard Time"),
+                ics.replace("TZOFFSETTO:-0400", "TZOFFSETTO:-0300"),
+                later_conflict.replace("COUNT=4", "COUNT=32"),
+            ]:
+                request(dict(ics=invalid), path="import/preview", expected=422)
+                request(dict(ics=invalid, decisions={uid: {"action": "create"}}), path="import", expected=422)
+                assert uid not in request(path="export")
         item, = request(preview, path="import/preview")["items"]
         assert item["uid"] == uid and item["exceptions"] == (2 if windows else 1) and item["existing"] is None
         assert uid not in request(path="export")

@@ -47,8 +47,13 @@
     if (fields.has('ATTENDEE')) review.push('Attendee responses')
     if (fields.has('URL') || fields.has('CONFERENCE')) review.push('Event and conference links')
     if ([...fields].some(key => /^X-(GOOGLE|MICROSOFT)-/.test(key))) review.push('Provider-specific fields')
-    const zoned = lines.some(line => /^(?:DTSTART|DTEND|EXDATE|RECURRENCE-ID);[^:]*\bTZID=/i.test(line))
-    return {provider, name, review, zoned}
+    // Only show this hint for Windows-style identifiers on authorized records.
+    // The service alone resolves names and verifies any embedded transitions.
+    const windowsZone = lines.some(line => {
+      const id = /^(?:DTSTART|DTEND|EXDATE|RECURRENCE-ID)(?:;[^:;]*)*?;TZID="?([^";:]+)"?(?:;|:)/i.exec(line)?.[1]
+      return id && (id.includes(' ') || /^UTC[+-]\d{2}$/.test(id))
+    })
+    return {provider, name, review, windowsZone}
   }
 
   function reset() {
@@ -133,7 +138,7 @@
     {@const summary = exportSummary(source)}
     <p role="status">Source reported by file · {summary.provider}{#if summary.name} · <bdi>{summary.name}</bdi>{/if}
       · {preview.length} {preview.length === 1 ? 'event' : 'events'} available</p>
-    {#if summary.zoned}
+    {#if summary.windowsZone}
       <p>Check local times and daylight-saving dates. Windows timezone names use the default IANA zone for each name.</p>
     {/if}
     {#if summary.review.length}

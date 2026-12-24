@@ -163,6 +163,9 @@ try {
   assert.equal(await timeNotice.count(), 0)
   const outlook = receivedIcs.replace('DTSTART;VALUE=DATE:20261208', 'DTSTART;TZID="Eastern Standard Time":20261208T090000')
     .replace('DTEND;VALUE=DATE:20261209', 'DTEND;TZID=Eastern Standard Time:20261208T100000')
+  await reviewFile(['PRODID:-//Google Inc//Google Calendar 70.9054//EN'], outlook.replaceAll('Eastern Standard Time', 'America/New_York'))
+  await importDialog.getByRole('status').filter({hasText:/Google Calendar/}).waitFor()
+  assert.equal(await timeNotice.count(), 0)
   await reviewFile(['PRODID:-//Microsoft Corporation//Outlook 16.0 MIMEDIR//EN','X-MICROSOFT-CDO-BUSYSTATUS:BUSY',
     'X-WR-CALNAME;VALUE=TEXT;X-LABEL="room:1":Team\\, East\\; Q1:\\nA\\\\B'], outlook)
   await importDialog.getByText(/Outlook Calendar/).waitFor()
