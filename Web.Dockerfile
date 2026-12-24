@@ -9,10 +9,10 @@ ARG FP_PLATFORM_COMMIT=0fc29724d05916240c402831aeb5febcc52110dc
 RUN git init -q /tmp/platform && \
     git -C /tmp/platform fetch -q --depth 1 https://github.com/fuzzypeanut/fuzzypeanut "$FP_PLATFORM_COMMIT" && \
     test "$(git -C /tmp/platform rev-parse FETCH_HEAD)" = "$FP_PLATFORM_COMMIT" && \
-    mkdir -p /src/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /src && \
+    mkdir -p /work/components && git -C /tmp/platform archive FETCH_HEAD components/design-system/src | tar -x -C /work && \
     rm -rf /tmp/platform
-# Build beside the pinned design system so the module's relative imports resolve.
-WORKDIR /src/components/calendar
+# Match the notice collector's absolute paths. Svelte uses them in scoped CSS identifiers.
+WORKDIR /work/components/calendar
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts && ln -s calendar/node_modules ../node_modules
 COPY tsconfig.json ./
@@ -21,12 +21,12 @@ RUN npm run check && npm run build
 
 FROM mcr.microsoft.com/playwright@sha256:2f05f8a734509a7b3f26a912639488ee08f58a7b292d14d62271bcff9038768f AS browser
 WORKDIR /test
-COPY --from=build /src/components/calendar/dist/main.js ./
-COPY --from=build /src/components/calendar/node_modules/playwright-core ./node_modules/playwright-core
-COPY --from=build /src/components/design-system/src/tokens.css /src/components/design-system/src/workspace.css \
-    /src/components/design-system/src/public.css ./
+COPY --from=build /work/components/calendar/dist/main.js ./
+COPY --from=build /work/components/calendar/node_modules/playwright-core ./node_modules/playwright-core
+COPY --from=build /work/components/design-system/src/tokens.css /work/components/design-system/src/workspace.css \
+    /work/components/design-system/src/public.css ./
 COPY tests/browser.mjs ./
 RUN node browser.mjs
 
 FROM scratch AS artifact
-COPY --from=build /src/components/calendar/dist /dist
+COPY --from=build /work/components/calendar/dist /dist

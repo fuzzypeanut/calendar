@@ -28,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Approved OCI repository and staged sha256 digest")
     parser.add_argument("frontend", type=Path, help="Exact built main.js")
+    parser.add_argument("--frontend-notices", type=Path, help="Generated browser notices for a release candidate")
     parser.add_argument("blobs", type=Path, help="Isolated package staging directory")
     parser.add_argument("key_id", help="Approved Calendar development publisher key ID")
     parser.add_argument("--contacts-contract", type=Path,
@@ -43,6 +44,12 @@ def main():
     manifest = json.loads((SOURCE / "manifest.template.json").read_text())
     manifest["services"][0]["image"] = {"repository": repository, "digest": f"sha256:{image_digest}"}
     manifest["frontend"]["assets"][0]["digest"] = stage(args.blobs, args.frontend.read_bytes())
+    if args.frontend_notices:
+        from tools.package import FRONTEND_NOTICES, verify_frontend
+        verify_frontend(args.frontend_notices)
+        manifest["frontend"]["assets"].extend(
+            {"path": "/" + name, "digest": stage(args.blobs, (args.frontend_notices / name).read_bytes())}
+            for name in FRONTEND_NOTICES)
     manifest["capabilities"]["consumed"][0]["contract"]["digest"] = stage(
         args.blobs, args.contacts_contract.read_bytes()
     )
