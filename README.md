@@ -72,10 +72,12 @@ non-Monday week starts on multi-week rules with explicit weekdays.
 
 File imports also accept exact Windows timezone names such as `Eastern Standard
 Time`. Calendar uses the Unicode CLDR default IANA zone for each name and its
-bundled daylight-saving rules. Check dates for regional differences. If the
-export defines its own rules for the Windows name or its IANA equivalent,
-export again with IANA names or UTC. CalDAV and subscriptions still require
-IANA names or UTC.
+bundled daylight-saving rules. Check dates for regional differences. For
+Outlook files with an embedded Windows timezone, Calendar checks a fixed
+offset or a pair of annual changes against the mapped zone for each year
+of the event or finite series. For conflicting or more complex rules, or
+an open-ended series with an embedded Windows zone, export using IANA names
+or UTC. CalDAV and subscriptions still require IANA names or UTC.
 
 **Export calendar** downloads one personal or named calendar. Named exports
 require full access and apply the current event visibility rules to every
