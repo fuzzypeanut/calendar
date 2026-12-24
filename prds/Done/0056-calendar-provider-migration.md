@@ -12,6 +12,8 @@ An authorized migration preview must identify supported calendars, records that 
 | Preserve all-day boundaries and zoned weekly recurrences with exceptions. Reject unsupported week boundaries before writing. | Service tests with synthetic Google Calendar and Outlook exports, including a monthly series across both clock changes |
 | Preserve duplicate detection, idempotency and tenant isolation. | Replay each import and preview again with the original and an unauthorized organization |
 
-[Calendar #18](https://github.com/fuzzypeanut/calendar/pull/18) qualified four public exports on AMD64. The 38 all-day events kept their exclusive ends. A Berlin series kept both exclusions. Two Outlook series kept all 25 monthly occurrences. Replaying the imports after a restart left all 41 records at revision one. The hosted service, Chromium and signed installation checks passed on AMD64 and ARM64.
+The hosted service, Chromium and signed installation checks for [Calendar #18](https://github.com/fuzzypeanut/calendar/pull/18) passed on AMD64 and ARM64 using synthetic fixtures. Synthetic tests cover moved exceptions. [Calendar #20](https://github.com/fuzzypeanut/calendar/pull/20) adds an export and reimport test for a series ending in a spring-forward gap. The missing occurrence stays skipped.
+
+A separate local AMD64 run used a disposable client and four public exports. The client and public files are outside the repository and CI. The 38 all-day events kept their exclusive ends. A Berlin series kept both exclusions. Two Outlook series kept all 25 monthly occurrences. Replaying the imports after a restart left all 41 records at revision one.
 
 The [file import limits](../../README.md#calendar-interchange) still apply. Complex historical definitions and open-ended series with embedded Windows rules remain unsupported. No direct provider access was added.
