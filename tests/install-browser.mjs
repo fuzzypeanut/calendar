@@ -16,6 +16,7 @@ import assert from 'node:assert/strict'
 import {createHmac, randomUUID} from 'node:crypto'
 import {readFile} from 'node:fs/promises'
 import {chromium} from 'playwright-core'
+import {confirmDisable} from './compat/0052-retained-catalog.mjs'
 
 const origin = process.env.FP_APP_ORIGIN
 const admin = process.env.FP_ADMIN_ORIGIN
@@ -112,8 +113,8 @@ try {
   // Disable, then uninstall with the data retained, in Manage plugins (as the platform's reinstall phase does).
   await nav.getByRole('button', {name: 'Manage plugins', exact: true}).click()
   await shell.getByRole('button', {name: `Disable ${plugin.name}`, exact: true}).click()
-  await shell.getByRole('dialog', {name: 'Disable plugin'}).getByRole('button', {name: 'Confirm plugin disablement'}).click()
-  await shell.getByText(`Disabled ${plugin.name}.`, {exact: true}).waitFor()
+  await confirmDisable(shell, admin, plugin)
+  pass('the Shell recovered a lost disabled-plugin catalog with one read retry and one disable request')
   await shell.getByRole('button', {name: `Uninstall ${plugin.pluginId}`, exact: true}).click()
   const uninstallDialog = shell.getByRole('dialog', {name: 'Uninstall plugin and keep its data'})
   const uncertain = uninstallDialog.getByText('Uninstall could not be confirmed. Retry to check the same request.', {exact: true})

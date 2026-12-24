@@ -90,6 +90,7 @@ browser() {
         --add-host fp-app.localhost:127.0.0.1 --add-host fp-admin.localhost:127.0.0.1 \
         -e FP_APP_ORIGIN=https://fp-app.localhost:8443 -e FP_ADMIN_ORIGIN=https://fp-admin.localhost:8444 \
         -e FP_ORGANIZATION=household -v "$state:/state" -v "$evidence:/evidence" \
+        -v "$PWD/tests/compat:/fixture-test/compat:ro" \
         -v "$1:/fixture-test/test.mjs:ro" --entrypoint node fp-ci-browser:local /fixture-test/test.mjs "${@:2}"
 }
 
