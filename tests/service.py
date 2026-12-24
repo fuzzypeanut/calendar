@@ -21,6 +21,7 @@ ACTOR = "bffffa2f-48e8-4113-9d7c-d0c24c34b64e"
 OTHER = "46de3c9a-04d8-41ce-a54e-dde67e4dcbac"
 PLUGIN = "org.fuzzypeanut.calendar"
 ACTION = PLUGIN + ".personal"
+ADMIN = PLUGIN + ".administer"
 PATH = f"https://client:8080/api/v1/plugins/{PLUGIN}/events"
 RANGE = "?start=2026-12-07T00:00:00Z&end=2026-12-14T00:00:00Z&startDate=2026-12-07&endDate=2026-12-14"
 DETAILS = dict(title="Private fixture", description="Confidential notes", location="Private location",
@@ -63,7 +64,7 @@ def prepare():
         workload: {"public_key_file": "/fixture/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
     write("audit-trust", {"calendar-audit-fixture": {
         "public_key_file": "/fixture/calendar-audit-fixture.pub", "scopes": ["audit:write"]}})
-    write("ceiling", {"allow": [ACTION]})
+    write("ceiling", {"allow": [ACTION, ADMIN]})
     for org in (ORG, "different-organization"):
         resource = dict(organizationId=org, owner=PLUGIN, type="platform.route", id="personal",
                         capabilityVersion="1.0.0")
@@ -82,7 +83,12 @@ def prepare():
                                     "visibleGroups": {"calendar-team": "Calendar team"}}
     policy["groups"]["calendar-team"] = {}
     policy["members"][OTHER]["groupIds"] = ["calendar-team"]
+    policy["organization"]["allow"].append(ADMIN)
+    policy["members"][ACTOR]["scopes"]["allow"].append(ADMIN)
+    policy["entitlements"].append(dict(actorId=ACTOR, action=ADMIN, effect="allow",
+                                       resource={**resource, "id": "administration"}))
     write(f"policy-{ORG}", policy)
+    policy["entitlements"].pop()
     policy["members"][OTHER]["groupIds"] = []
     write("policy-withdrawn", policy)
     write("gateway-ca.crt", (ROOT / "ca.crt").read_text())
@@ -92,13 +98,13 @@ def prepare():
               key=encoded(run("pkey", "-in", "calendar-audit-fixture.pem", "-outform", "DER")))))
 
 
-def proof(org, actor, **device_claims):
+def proof(org, actor, *, management=False, **device_claims):
     now = int(time.time())
     header = encoded(b'{"alg":"EdDSA","typ":"JWT"}')
     payload = encoded(json.dumps(dict(iss="identity-fixture", aud="fp.authorization", sub=actor,
         scope="authorization:check", iat=now, nbf=now, exp=now + 5, jti=str(uuid4()),
-        organization_id=org, action=ACTION, resource_owner=PLUGIN, resource_type="platform.route",
-        resource_id="personal", capability_version="1.0.0", **device_claims)).encode())
+        organization_id=org, action=ADMIN if management else ACTION, resource_owner=PLUGIN, resource_type="platform.route",
+        resource_id="administration" if management else "personal", capability_version="1.0.0", **device_claims)).encode())
     message = f"{header}.{payload}"
     with NamedTemporaryFile(dir=ROOT) as body:
         body.write(message.encode())
@@ -107,12 +113,13 @@ def proof(org, actor, **device_claims):
     return message + "." + encoded(signed)
 
 
-def request(change=None, *, revision=None, key=None, org=ORG, actor=ACTOR, expected=200, path=None, query=None):
+def request(change=None, *, revision=None, key=None, org=ORG, actor=ACTOR, expected=200, path=None, query=None,
+            management=False, device=None):
     tls = ssl.create_default_context(cafile=ROOT / "ca.crt")
     tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
     headers = {"Content-Type": "application/json"}
     if actor:
-        headers["Authorization"] = "Bearer " + proof(org, actor)
+        headers["Authorization"] = "Bearer " + proof(org, actor, management=management, **(device or {}))
     if change:
         headers["Idempotency-Key"] = key or str(uuid4())
     if revision is not None:
@@ -125,7 +132,8 @@ def request(change=None, *, revision=None, key=None, org=ORG, actor=ACTOR, expec
     except HTTPError as error:
         response = error
     with response:
-        assert response.status == expected, (response.status, expected, response.read())
+        assert response.status in (expected if isinstance(expected, tuple) else (expected,)), (
+            response.status, expected, response.read())
         if response.headers.get_content_type() == "text/calendar":
             return response.read().decode()
         return None if response.status == 204 else json.load(response)

@@ -67,6 +67,10 @@ const server = createServer(async (request, response) => {
       import { mount } from '/main.js'
       const entries = new Map()
       const calendars = new Map()
+      const resources = new Map()
+      const reservations = new Map()
+      window.resourceManager = true
+      window.bookingWrites = []
       let lastWrite
       const controller = new AbortController()
       const subscribers = new Set()
@@ -86,6 +90,11 @@ const server = createServer(async (request, response) => {
           return () => subscribers.delete(listener)
         },
         async request(path, options) {
+          if (path === '/resources') return [...resources.values()].filter(item => item.open)
+          if (path === '/admin/resources' && !window.resourceManager) throw Error('ACCESS_DENIED')
+          if (path === '/admin/resources' && !options?.method) return [...resources.values()]
+          if (path.startsWith('/resources/availability?')) return []
+          if (path.startsWith('/bookings?')) return [...reservations.values()]
           if (path === '/calendars') {
             if (!options?.method) return [...calendars.values()]
             const calendar = JSON.parse(options.body)
@@ -122,6 +131,24 @@ const server = createServer(async (request, response) => {
           if (change.revision && options.headers['If-Match'] !== '"' + change.revision + '"') throw Error('Missing revision precondition')
           const id = change.id || crypto.randomUUID()
           const revision = (change.revision || 0) + 1
+          if (path === '/admin/resources') {
+            resources.set(id, {...change.resource, id, revision})
+            return {id, revision}
+          }
+          if (path === '/bookings') {
+            window.bookingWrites.push({change, key:options.headers['Idempotency-Key']})
+            if (window.bookingWrites.length === 1) throw Error('RESOURCE_BUSY')
+            if (window.bookingWrites.length === 2) throw Error('OPERATION_OUTCOME_UNKNOWN')
+            if (change.operation === 'cancel') reservations.delete(id)
+            else {
+              const {schedule, resourceId, resourceRevision} = change
+              const resource = resources.get(resourceId)
+              if (resourceRevision !== resource.revision) throw Error('STALE_RESERVATION')
+              reservations.set(id, {id, revision, schedule, resourceId, name:resource.name, canReschedule:true, canCancel:true,
+                start:schedule.start + 'Z', end:schedule.end + 'Z'})
+            }
+            return {id, revision}
+          }
           if (change.operation === 'delete') entries.delete(id)
           else {
             const when = change.details.when
@@ -346,6 +373,61 @@ try {
   await page.clock.resume()
   await notifications.getByRole('button', { name:'Dismiss reminder', exact:true }).click()
   await notifications.waitFor({ state:'hidden' })
+  const rooms = page.getByRole('button', {name:'Rooms and equipment', exact:true})
+  const booking = page.getByRole('dialog', {name:'Rooms and equipment'})
+  await rooms.press('Enter')
+  await booking.getByRole('button', {name:'Manage resources'}).click()
+  await booking.getByLabel('Name', {exact:true}).fill('Studio')
+  await booking.getByLabel('Maximum occurrences').fill('4')
+  await booking.getByLabel('Open for booking', {exact:false}).check()
+  await booking.getByRole('button', {name:'Save resource'}).click()
+  await booking.getByText('Available for booking.', {exact:true}).waitFor()
+  const tomorrow = await page.evaluate(() => new Date(Date.now() + 86400000).toISOString().slice(0, 10))
+  await booking.getByLabel('Reservation start').fill(tomorrow + 'T10:00')
+  await booking.getByLabel('Reservation end').fill(tomorrow + 'T11:00')
+  await booking.getByRole('combobox', {name:'Repeat', exact:true}).selectOption('weekly')
+  await booking.getByLabel('Occurrences', {exact:true}).fill('3')
+  const reserve = booking.getByRole('button', {name:'Reserve', exact:true})
+  await reserve.click()
+  await booking.getByRole('alert').filter({hasText:'Already reserved'}).waitFor()
+  await booking.getByLabel('Reservation start').fill(tomorrow + 'T10:15')
+  await reserve.click()
+  await booking.getByRole('alert').filter({hasText:'result is uncertain'}).waitFor()
+  await reserve.click()
+  await booking.waitFor({state:'hidden'})
+  const reserved = page.getByRole('button', {name:/^Reserved · Studio,/})
+  await reserved.waitFor()
+  const writes = await page.evaluate(() => window.bookingWrites)
+  assert.notEqual(writes[0].key, writes[1].key)
+  assert.deepEqual(writes[1], writes[2])
+  assert.equal(writes[2].change.schedule.count, 3)
+  assert.equal(writes[2].change.schedule.frequency, 'weekly')
+  for (const view of ['day', 'month', 'week', 'agenda']) {
+    await page.getByLabel('View', {exact:true}).selectOption(view)
+    await reserved.waitFor()
+  }
+  await reserved.click()
+  await booking.getByLabel('Reservation end').fill(tomorrow + 'T11:15')
+  await booking.getByRole('button', {name:'Save reservation'}).click()
+  await booking.waitFor({state:'hidden'})
+  await reserved.filter({hasText:'11:15'}).waitFor()
+  await page.setViewportSize({width:320, height:800})
+  await reserved.press('Enter')
+  await booking.getByText('Changes apply to the whole series.').waitFor()
+  assert.ok(await booking.evaluate(node => node.scrollWidth <= node.clientWidth))
+  page.once('dialog', confirmation => confirmation.accept())
+  await booking.getByRole('button', {name:'Cancel reservation'}).click()
+  await reserved.waitFor({state:'hidden'})
+  const change = await page.evaluate(() => window.bookingWrites.at(-1).change)
+  assert.equal(change.operation, 'cancel')
+  assert.equal(change.revision, 2)
+  await page.setViewportSize({width:1280, height:900})
+  await page.evaluate(() => window.resourceManager = false)
+  await rooms.press('Enter')
+  await booking.getByLabel('Room or equipment').waitFor()
+  assert.equal(await booking.getByRole('button', {name:'Manage resources'}).count(), 0)
+  await page.keyboard.press('Escape')
+  console.log('Calendar Chromium fixture passed room policy, conflict recovery, safe retry, all four views, rescheduling and cancellation.')
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
 } finally {

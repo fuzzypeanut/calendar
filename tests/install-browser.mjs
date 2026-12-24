@@ -60,7 +60,8 @@ try {
     if (method !== 'GET') headers['Idempotency-Key'] = key
     const response = await context.request.fetch(`${origin}/api/v1/plugins/${plugin.pluginId}${path}`, {method, data, headers})
     assert.ok(expected.includes(response.status()), `${method} ${path}: ${response.status()} ${await response.text()}`)
-    return response.json()
+    // A denied Gateway route may have an empty response body.
+    if (response.ok()) return response.json()
   }
   const kept = {id: randomUUID(), name: 'Kept across the reinstall', color: '#23716c'}
   // Calendar takes the new calendar's ID as its Idempotency-Key.
@@ -153,7 +154,10 @@ try {
   await dialog.getByText('org.fuzzypeanut.calendar.personal', {exact: true}).waitFor({timeout: 120_000})
   await dialog.getByLabel('Allow the signed frontend to run in the application Shell').check()
   await dialog.getByLabel(`Allow members to open ${plugin.name}`).check()
-  await dialog.getByLabel('Group').selectOption('members')
+  await dialog.getByRole('combobox', {name: 'Group', exact: true}).selectOption('members')
+  const management = dialog.getByRole('checkbox', {name: /org\.fuzzypeanut\.calendar\.administer/})
+  await management.waitFor()
+  assert.equal(await management.isChecked(), false, 'managing resources must be opt-in')
   await dialog.getByRole('button', {name: 'Confirm installation'}).click()
   await dialog.waitFor({state: 'hidden'})
   // The installer's earlier request for the platform build is listed too; this one carries the dry-run version.
@@ -171,6 +175,10 @@ try {
   const calendars = await call('GET', '/calendars')
   assert.ok(calendars.some(item => item.id === kept.id && item.name === kept.name), JSON.stringify(calendars))
   pass('the released Calendar route answered through the Gateway after Authorization allowed the member, with the calendar retained in its provisioned database')
+
+  assert.deepEqual(await call('GET', '/resources'), [])
+  await call('GET', '/admin/resources', undefined, [403])
+  pass('members see the empty resource directory after upgrade and cannot administer it through the personal route')
 
   const tab = await context.newPage()
   tab.setDefaultTimeout(30000)

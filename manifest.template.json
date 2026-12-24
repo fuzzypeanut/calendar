@@ -4,7 +4,7 @@
   "name": "Calendar",
   "description": "Personal scheduling with timed and all-day events.",
   "publisher": "org.fuzzypeanut",
-  "version": "1.0.0-dev.20",
+  "version": "1.0.0-dev.21",
   "license": "Apache-2.0",
   "category": "application",
   "platform": ">=1.0.0 <2.0.0",
@@ -21,8 +21,14 @@
     "contract": {"path": "/mail-scheduling.openapi.json", "digest": "${mailSchedulingDigest}"}
   }]},
   "permissions": {
-    "definitions": [{"id": "org.fuzzypeanut.calendar.personal", "description": "View and manage your personal events in this organization"}],
-    "requests": [{"id": "org.fuzzypeanut.calendar.personal", "optional": false}]
+    "definitions": [
+      {"id": "org.fuzzypeanut.calendar.personal", "description": "Manage your events and book published rooms and equipment in this organization"},
+      {"id": "org.fuzzypeanut.calendar.administer", "description": "Manage rooms, equipment and booking limits in this organization"}
+    ],
+    "requests": [
+      {"id": "org.fuzzypeanut.calendar.personal", "optional": false},
+      {"id": "org.fuzzypeanut.calendar.administer", "optional": true}
+    ]
   },
   "services": [{
     "id": "api",
@@ -36,7 +42,7 @@
     "storage": {"database": true},
     "audit": true,
     "egressProfiles": ["calendar-subscriptions"],
-    "migration": {"targetRevision": "0012", "mode": "expand"}
+    "migration": {"targetRevision": "0013", "mode": "expand"}
   }],
   "frontend": {
     "entrypoint": "/main.js",
@@ -47,6 +53,10 @@
     "routes": [{
       "id": "personal", "prefix": "/api/v1/plugins/org.fuzzypeanut.calendar",
       "service": "api", "methods": ["GET", "POST"], "permission": "org.fuzzypeanut.calendar.personal",
+      "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
+    }, {
+      "id": "administration", "prefix": "/api/v1/plugins/org.fuzzypeanut.calendar/admin",
+      "service": "api", "methods": ["GET", "POST"], "permission": "org.fuzzypeanut.calendar.administer",
       "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
     }],
     "resourceTypes": [],

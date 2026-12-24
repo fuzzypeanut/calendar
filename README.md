@@ -36,6 +36,14 @@ The Contacts lookup contract in the package is the public file from the Contacts
 
 ## Integration
 
+In **Rooms and equipment**, Calendar members can see published resources, check busy
+times and book a single slot or a daily or weekly series. To delegate management,
+approve the optional `org.fuzzypeanut.calendar.administer` permission when installing
+Calendar. Select a group of resource managers separately from the group that can open
+Calendar. Leave the management group empty to grant access later in Application access.
+New resources start closed. Closing a resource hides it from discovery and preserves
+existing reservations, which members can still cancel.
+
 The [API](calendar.openapi.yaml) is called through the Shell-owned gateway route. The backend requires mutual TLS, validates the exact delegation through Authorization, then scopes database access by organization and actor. PostgreSQL verifies the server certificate. Run the `migrate` subcommand with the controller-provided migration credential at `FP_DATABASE_URL_FILE`. The runtime uses the controller's separate database credential and workload files under `/run/fp/workload`. Bind `application.json` to the installed `organization` and configure `audit.origin`, `audit.issuer` and `audit.key` with the operator-approved write-only Audit workload credential. Supply the key as base64url-encoded Ed25519 PKCS#8 in the protected runtime configuration. Keep the Audit issuer stable for retries across workload restarts and rotations. Audit verifies the signing key through its own admission authority. Grant only the private Audit destination in the applicable deployment policy.
 
 The [manifest template](manifest.template.json) is input to package staging. It declares Contacts as a required dependency, so the Registry installs Calendar only where Contacts is active, and provides `org.fuzzypeanut.calendar.caldav` through the personal route ([DAV capability 1.0](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/contracts/capabilities/dav-v1.md)). `tests/manifest.sh` checks both. Run `package.py IMAGE MAIN_JS BLOBS KEY_ID --contacts-contract CONTACT_SUGGESTIONS_CONTRACT` (the output of `bash tools/contacts-contract.sh`) in the build container to stage the frontend and API artifacts and emit the exact canonical unsigned manifest to stdout. The OCI manifest or index must already be staged. The authorized publisher signs those bytes and adds the detached signature to the manifest. The template uses the development publisher namespace and must be paired with authorized Calendar-specific trust. Use the same package contract on Compose and Helm. Each target requires independent verification.

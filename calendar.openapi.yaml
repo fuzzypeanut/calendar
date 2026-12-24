@@ -5,6 +5,132 @@ info:
 security:
   - scopedDelegation: []
 paths:
+  /api/v1/plugins/org.fuzzypeanut.calendar/resources:
+    get:
+      operationId: discoverResources
+      description: Published rooms and equipment for interactive Calendar members in this organization.
+      responses:
+        '200': { $ref: '#/components/responses/ResourceDirectory' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.fuzzypeanut.calendar/admin/resources:
+    get:
+      operationId: manageResourceDirectory
+      description: Includes closed resources. Requires the separately admitted administration route.
+      responses:
+        '200': { $ref: '#/components/responses/ResourceDirectory' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: changeResourcePolicy
+      description: Requires org.fuzzypeanut.calendar.administer on the administration route. Closure preserves reservations.
+      parameters:
+        - { $ref: '#/components/parameters/RequestKey' }
+        - { $ref: '#/components/parameters/MatchRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation, resource]
+              properties:
+                operation: { enum: [create, update] }
+                resource: { $ref: '#/components/schemas/BookingPolicy', unevaluatedProperties: false }
+                id: { type: string, format: uuid }
+                revision: { type: integer, minimum: 1 }
+              if: { properties: { operation: { const: update } } }
+              then: { required: [id, revision] }
+              else: { not: { anyOf: [{ required: [id] }, { required: [revision] }] } }
+      responses:
+        '200': { $ref: '#/components/responses/BookingChange' }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.fuzzypeanut.calendar/resources/availability:
+    get:
+      operationId: resourceAvailability
+      description: Busy times only for one published resource. At most 31 days, from one day back to 367 days ahead. Results are clipped to the requested window and adjacent slots are combined.
+      parameters:
+        - { name: resourceId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/WindowStart' }
+        - { $ref: '#/components/parameters/WindowEnd' }
+      responses:
+        '200':
+          description: Half-open intervals, without reservation or member identifiers.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 2000
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [start, end]
+                  properties:
+                    start: { type: string, format: date-time }
+                    end: { type: string, format: date-time }
+        default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.fuzzypeanut.calendar/bookings:
+    get:
+      operationId: myReservations
+      description: The member's own reserved slots in a window of at most 94 days, including reservations on closed resources.
+      parameters:
+        - { $ref: '#/components/parameters/WindowStart' }
+        - { $ref: '#/components/parameters/WindowEnd' }
+      responses:
+        '200':
+          description: One entry per overlapping occurrence with its whole-series revision.
+          content:
+            application/json:
+              schema:
+                type: array
+                maxItems: 2000
+                items:
+                  type: object
+                  required: [id, revision, resourceId, name, start, end, schedule, canReschedule, canCancel]
+                  properties:
+                    canReschedule: { type: boolean }
+                    canCancel: { type: boolean }
+                    id: { type: string, format: uuid }
+                    revision: { type: integer, minimum: 1 }
+                    resourceId: { type: string, format: uuid }
+                    name: { type: string }
+                    start: { type: string, format: date-time }
+                    end: { type: string, format: date-time }
+                    schedule: { $ref: '#/components/schemas/ReservationSchedule' }
+        default: { $ref: '#/components/responses/Error' }
+    post:
+      operationId: changeReservation
+      description: Reserve all slots atomically. Only the booking member may reschedule before the series begins or release the remaining time. A new or revised schedule requires the current resource policy revision.
+      parameters:
+        - { $ref: '#/components/parameters/RequestKey' }
+        - { $ref: '#/components/parameters/MatchRevision' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [operation, resourceId]
+              properties:
+                operation: { enum: [create, update, cancel] }
+                resourceId: { type: string, format: uuid }
+                resourceRevision: { type: integer, minimum: 1 }
+                id: { type: string, format: uuid }
+                revision: { type: integer, minimum: 1 }
+                schedule: { $ref: '#/components/schemas/ReservationSchedule' }
+              allOf:
+                - if: { properties: { operation: { const: create } } }
+                  then: { not: { anyOf: [{ required: [id] }, { required: [revision] }] } }
+                  else: { required: [id, revision] }
+                - if: { properties: { operation: { const: cancel } } }
+                  then: { not: { anyOf: [{ required: [resourceRevision] }, { required: [schedule] }] } }
+                  else: { required: [resourceRevision, schedule] }
+      responses:
+        '200': { $ref: '#/components/responses/BookingChange' }
+        '409': { description: A slot is busy or this request key was used for a different change. }
+        '412': { description: The resource or reservation revision is stale or unavailable to this actor. }
+        '422': { description: A slot violates the policy or falls into a gap in the time zone. }
+        default: { $ref: '#/components/responses/Error' }
   /api/v1/plugins/org.fuzzypeanut.calendar/shares/recipients:
     post:
       operationId: searchShareRecipients
@@ -460,7 +586,53 @@ paths:
 components:
   securitySchemes:
     scopedDelegation: { type: http, scheme: bearer }
+  parameters:
+    RequestKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, format: uuid }
+    MatchRevision:
+      name: If-Match
+      in: header
+      description: Quoted revision required on update or cancellation. Omit on creation.
+      schema: { type: string, pattern: '^"[1-9][0-9]*"$' }
+    WindowStart:
+      name: start
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
+    WindowEnd:
+      name: end
+      in: query
+      required: true
+      schema: { type: string, format: date-time }
   responses:
+    ResourceDirectory:
+      description: Organization resources and booking limits
+      content:
+        application/json:
+          schema:
+            type: array
+            maxItems: 500
+            items:
+              allOf:
+                - { $ref: '#/components/schemas/BookingPolicy' }
+                - type: object
+                  required: [id, revision]
+                  properties:
+                    id: { type: string, format: uuid }
+                    revision: { type: integer, minimum: 1 }
+    BookingChange:
+      description: Saved resource or reservation, including the result of an identical retry
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [id, revision]
+            properties:
+              id: { type: string, format: uuid }
+              revision: { type: integer, minimum: 1 }
     Error:
       description: Standard error envelope
       content:
@@ -473,6 +645,32 @@ components:
               message: { type: string }
               requestId: { type: string, format: uuid }
   schemas:
+    BookingPolicy:
+      type: object
+      required: [name, kind, open, maxMinutes, advanceDays, maxOccurrences]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 100 }
+        kind: { enum: [room, equipment] }
+        open: { type: boolean }
+        maxMinutes: { type: integer, minimum: 1, maximum: 1440 }
+        advanceDays: { type: integer, minimum: 1, maximum: 366 }
+        maxOccurrences: { type: integer, minimum: 1, maximum: 52 }
+    ReservationSchedule:
+      type: object
+      description: Local wall times with minute precision. Both endpoints must exist and each slot must fit the current booking limits.
+      additionalProperties: false
+      required: [start, end, timezone, frequency, count]
+      properties:
+        start: { type: string, examples: ['2027-05-10T09:00:00'] }
+        end: { type: string, examples: ['2027-05-10T10:00:00'] }
+        timezone: { type: string, description: IANA time zone }
+        startFold: { enum: [earlier, later], default: earlier }
+        endFold: { enum: [earlier, later], default: earlier }
+        frequency: { enum: [once, daily, weekly] }
+        count: { type: integer, minimum: 1, maximum: 52 }
+      if: { properties: { frequency: { const: once } } }
+      then: { properties: { count: { const: 1 } } }
+      else: { properties: { count: { minimum: 2 } } }
     CalendarImportSource:
       type: object
       required: [ics]

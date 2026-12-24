@@ -34,7 +34,12 @@ print("PASS Calendar manifest validates against the platform manifest schema")
 assert manifest["dependencies"] == [{"id": "org.fuzzypeanut.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": False}], manifest["dependencies"]
 consumed = {c["id"]: c["optional"] for c in manifest["capabilities"]["consumed"]}
 assert consumed == {"org.fuzzypeanut.contacts.lookup": True, "org.fuzzypeanut.mail.scheduling": True}, consumed
-route = manifest["registrations"]["routes"][0]
+route, management = manifest["registrations"]["routes"]
+assert management == {"id": "administration", "prefix": route["prefix"] + "/admin", "methods": ["GET", "POST"],
+                      "permission": manifest["id"] + ".administer", "service": "api", "contract": route["contract"]}
+assert manifest["permissions"]["requests"] == [{"id": route["permission"], "optional": False},
+                                              {"id": management["permission"], "optional": True}]
+print("PASS resource administration is optional and bound to a separate permission and nested route")
 assert manifest["capabilities"]["provided"] == [{"id": manifest["id"] + ".caldav", "version": "1.0.0", "route": route["id"],
                                                  "contract": route["contract"]}], manifest["capabilities"]["provided"]
 print("PASS Calendar requires Contacts, keeps lookup and Mail scheduling optional and provides CalDAV through its route")

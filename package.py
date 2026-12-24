@@ -49,9 +49,9 @@ def main():
     manifest["capabilities"]["consumed"][1]["contract"]["digest"] = stage(
         args.blobs, (SOURCE / "mail-scheduling.openapi.json").read_bytes()
     )
-    manifest["registrations"]["routes"][0]["contract"]["digest"] = stage(
-        args.blobs, (SOURCE / "calendar.openapi.yaml").read_bytes()
-    )
+    contract = stage(args.blobs, (SOURCE / "calendar.openapi.yaml").read_bytes())
+    for route in manifest["registrations"]["routes"]:
+        route["contract"]["digest"] = contract
     # CalDAV is served by the personal route, so its capability names the route's contract.
     manifest["capabilities"]["provided"][0]["contract"]["digest"] = manifest["registrations"]["routes"][0]["contract"]["digest"]
     manifest["integrity"] = {"keyId": args.key_id}
