@@ -16,7 +16,7 @@ Amendment 2026-12-13 (owner decision 2026-12-12, [decision register](https://git
 
 - Use the existing signed application lifecycle, canonical Identity, Authorization, Audit, Shell and design system. Use the PRD 0005 controlled-development baseline integrated at `5783f4c` and recorded at `56f547a`.
 - Calendar requires Contacts. Its manifest declares `org.example.contacts` as a required dependency, so the Registry refuses to install Calendar without it (`DEPENDENCY_MISSING`), and the installer activates Contacts first.
-- Contacts lookup stays an optional capability for attendee suggestions, because a member may have no access to Contacts. Resolve through the declared capability and current book permissions. Typed addresses always work, with or without suggestions. Use the [integrated recipient lookup contract](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/components/contacts-starter/contact-suggestions.openapi.json).
+- Contacts lookup stays an optional capability for attendee suggestions, because a member may have no access to Contacts. Resolve through the declared capability and current book permissions. Typed addresses always work, with or without suggestions. Use the [integrated recipient lookup contract](https://github.com/fuzzypeanut/contacts/blob/71e5ab897aa079451894c62217667af4dedc7a0a/contact-suggestions.openapi.json).
 - Local reminders work independently. Use Mail or Notification delivery only through a qualified existing contract. Surface pending and failed delivery states until a real transport is available.
 - Reuse the scoped connected-device credential model for CalDAV, with a distinct protocol purpose and selected-calendar grants. Enable support only after interoperability and destinations are qualified.
 
@@ -53,7 +53,7 @@ Record correctness fixtures for spring and fall DST, calendar-day semantics, rec
 
 ## Owner amendments and qualification conditions
 
-Use Svelte, strict TypeScript and the shared design system, a Rust backend and an application-owned PostgreSQL database. Lower-level rendering and recurrence libraries require suitable licenses. Use Docker for development and verification and qualify Compose and Helm as peers. Use unique isolated project, network, container and volume names. Keep any shared contract changes independently reviewable. Track [Google Calendar and Outlook migration](../Todo/0056-calendar-provider-migration.md) and [enterprise resource booking](../Todo/0057-calendar-resource-booking.md) separately.
+Use Svelte, strict TypeScript and the shared design system, a Rust backend and an application-owned PostgreSQL database. Lower-level rendering and recurrence libraries require suitable licenses. Use Docker for development and verification and qualify Compose and Helm as peers. Use unique isolated project, network, container and volume names. Keep any shared contract changes independently reviewable. Track [Google Calendar and Outlook migration](../Todo/0056-calendar-provider-migration.md) and [enterprise resource booking](0057-calendar-resource-booking.md) separately.
 
 | Owner requirement | Acceptance evidence |
 |---|---|
