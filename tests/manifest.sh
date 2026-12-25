@@ -37,6 +37,17 @@ assert consumed == {"org.fuzzypeanut.contacts.lookup": True, "org.fuzzypeanut.ma
 route, management = manifest["registrations"]["routes"]
 assert management == {"id": "administration", "prefix": route["prefix"] + "/admin", "methods": ["GET", "POST"],
                       "permission": manifest["id"] + ".administer", "service": "api", "contract": route["contract"]}
+settings = {item["id"]: item for item in manifest["settings"]}
+assert settings == {
+    "org.fuzzypeanut.calendar.working-hours": {
+        "id": "org.fuzzypeanut.calendar.working-hours", "title": "Working hours",
+        "description": "Default working hours for event scheduling and availability.",
+        "levels": ["server", "organization", "personal"], "type": "text", "rule": "override"},
+    "org.fuzzypeanut.calendar.current-time-indicator": {
+        "id": "org.fuzzypeanut.calendar.current-time-indicator", "title": "Current-time indicator",
+        "description": "Show the current time indicator in Calendar.",
+        "levels": ["personal"], "type": "boolean"}}
+print("PASS Calendar declares working hours at three override levels and its personal time indicator")
 assert manifest["permissions"]["requests"] == [{"id": route["permission"], "optional": False},
                                               {"id": management["permission"], "optional": True}]
 print("PASS resource administration is optional and bound to a separate permission and nested route")

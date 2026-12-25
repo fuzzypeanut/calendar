@@ -20,6 +20,14 @@
     "id": "org.fuzzypeanut.mail.scheduling", "range": ">=1.0.0 <2.0.0", "optional": true,
     "contract": {"path": "/mail-scheduling.openapi.json", "digest": "${mailSchedulingDigest}"}
   }]},
+  "settings": [
+    {"id": "org.fuzzypeanut.calendar.working-hours", "title": "Working hours",
+     "description": "Default working hours for event scheduling and availability.",
+     "levels": ["server", "organization", "personal"], "type": "text", "rule": "override"},
+    {"id": "org.fuzzypeanut.calendar.current-time-indicator", "title": "Current-time indicator",
+     "description": "Show the current time indicator in Calendar.",
+     "levels": ["personal"], "type": "boolean"}
+  ],
   "permissions": {
     "definitions": [
       {"id": "org.fuzzypeanut.calendar.personal", "description": "Manage your events and book published rooms and equipment in this organization"},
