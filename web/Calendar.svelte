@@ -22,7 +22,7 @@
     overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
   } from './dates'
 
-  type Preferences = {start: number; end: number; showTime: boolean}
+  type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean}
 
   type Scope = 'series' | 'occurrence' | 'following'
 
@@ -55,6 +55,7 @@
   const preferenceKey = $derived('fp.calendar.schedule.' + context.organization + '.' + (context.user?.actorId ?? ''))
   let workingStart = $state('09:00')
   let workingEnd = $state('17:00')
+  let inheritedHours = $state(true)
   let showTime = $state(true)
   let preferenceStart = $state('09:00')
   let preferenceEnd = $state('17:00')
@@ -104,13 +105,14 @@
   function applyPreferences(saved: Preferences) {
     workingStart = timeInput(saved.start)
     workingEnd = timeInput(saved.end)
+    inheritedHours = saved.inherited === true
     showTime = saved.showTime
   }
 
-  function storePreferences(change: Preferences, initialize = false) {
+  function storePreferences(change: Preferences, initialize = false, inherit = false) {
     return context.request<Preferences>('/preferences', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({...change, initialize})
+      body: JSON.stringify({...change, initialize, inherit})
     })
   }
 
@@ -128,7 +130,7 @@
           try { localStorage.removeItem(key) } catch { /* Local storage is optional. */ }
         }
       }
-      if (saved && !signal.aborted) applyPreferences(saved)
+      if (!signal.aborted) applyPreferences(saved ?? {start:540, end:1020, showTime:true, inherited:true})
     } catch { if (!signal.aborted) preferenceError = 'Working hours could not be loaded.' }
     finally { if (!signal.aborted) preferenceBusy = false }
   }
@@ -204,14 +206,16 @@
     preferences = true
   }
 
-  async function savePreferences() {
-    if (preferenceBusy || !preferenceStart || !preferenceEnd || preferenceStart >= preferenceEnd) return
+  async function savePreferences(reset = false) {
+    if (preferenceBusy || (!reset && (!preferenceStart || !preferenceEnd || preferenceStart >= preferenceEnd))) return
+    const inherit = reset || (inheritedHours && preferenceStart === workingStart && preferenceEnd === workingEnd)
     preferenceBusy = true
     preferenceError = ''
     try {
       applyPreferences(await storePreferences({
-        start: minutes(preferenceStart), end: minutes(preferenceEnd), showTime: preferenceIndicator
-      }))
+        start: minutes(reset ? workingStart : preferenceStart), end: minutes(reset ? workingEnd : preferenceEnd),
+        showTime: preferenceIndicator
+      }, false, inherit))
       preferences = false
     } catch { preferenceError = 'Working hours could not be saved. Try again.' }
     finally { preferenceBusy = false }
@@ -824,6 +828,9 @@
     {#if preferenceStart >= preferenceEnd}<p role="alert">Working hours must end after they start.</p>{/if}
     <label class="checkbox"><input type="checkbox" bind:checked={preferenceIndicator} /> Show current-time indicator</label>
     {#if preferenceError}<p role="alert">{preferenceError}</p>{/if}
+    {#if !inheritedHours}
+      <Button type="button" disabled={preferenceBusy} onclick={() => savePreferences(true)}>Use inherited hours</Button>
+    {/if}
     <Button type="submit" primary disabled={preferenceBusy || preferenceStart >= preferenceEnd}>Save</Button>
   </form>
 </Dialog>

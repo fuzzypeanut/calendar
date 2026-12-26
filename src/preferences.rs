@@ -9,6 +9,8 @@ pub(crate) struct Preferences {
     start: i16,
     end: i16,
     show_time: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    inherited: bool,
 }
 
 #[derive(Deserialize)]
@@ -19,6 +21,8 @@ pub(crate) struct Change {
     show_time: bool,
     #[serde(default)]
     initialize: bool,
+    #[serde(default)]
+    inherit: bool,
 }
 
 pub(crate) async fn get(
@@ -30,7 +34,7 @@ pub(crate) async fn get(
 }
 
 async fn load(app: &App, who: &crate::Claims) -> Result<Option<Preferences>, Fault> {
-    let row = sqlx::query_as::<_, (i16, i16, bool)>(
+    let row = sqlx::query_as::<_, (Option<i16>, Option<i16>, bool)>(
         "SELECT work_start, work_end, show_time FROM calendar_scheduling_preferences
          WHERE organization_id = $1 AND actor_id = $2",
     )
@@ -39,8 +43,9 @@ async fn load(app: &App, who: &crate::Claims) -> Result<Option<Preferences>, Fau
     .fetch_optional(&app.db)
     .await?;
     Ok(row.map(|(start, end, show_time)| Preferences {
-        start,
-        end,
+        inherited: start.is_none(),
+        start: start.unwrap_or(540),
+        end: end.unwrap_or(1020),
         show_time,
     }))
 }
@@ -52,7 +57,7 @@ pub(crate) async fn save(
 ) -> Result<Json<Option<Preferences>>, Fault> {
     let who = actor(&app, &headers).await?;
     let Json(change) = body.map_err(|_| INVALID)?;
-    if !(0..change.end).contains(&change.start) || change.end > 1439 {
+    if (change.initialize && change.inherit) || !(0..change.end).contains(&change.start) || change.end > 1439 {
         return Err(INVALID);
     }
     sqlx::query(
@@ -65,8 +70,8 @@ pub(crate) async fn save(
     )
     .bind(&who.organization_id)
     .bind(who.sub)
-    .bind(change.start)
-    .bind(change.end)
+    .bind((!change.inherit).then_some(change.start))
+    .bind((!change.inherit).then_some(change.end))
     .bind(change.show_time)
     .bind(change.initialize)
     .execute(&app.db)

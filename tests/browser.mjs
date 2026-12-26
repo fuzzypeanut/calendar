@@ -103,8 +103,8 @@ const server = createServer(async (request, response) => {
           }
           if (path === '/preferences') {
             if (options?.method === 'POST') {
-              const {start, end, showTime} = JSON.parse(options.body)
-              window.schedulingPreferences = {start, end, showTime}
+              const {start, end, showTime, inherit} = JSON.parse(options.body)
+              window.schedulingPreferences = inherit ? {start:540,end:1020,showTime,inherited:true} : {start, end, showTime}
             }
             return window.schedulingPreferences ?? null
           }
@@ -252,6 +252,10 @@ try {
   await assistance.getByRole('button', {name:'10:00', exact:true}).click()
   assert.match(await page.getByLabel('Start', {exact:true}).inputValue(), /T10:00/)
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: 'Working hours', exact: true }).click()
+  await page.getByRole('button', { name: 'Use inherited hours' }).click()
+  await page.getByRole('dialog', {name:'Working hours'}).waitFor({state:'hidden'})
+  assert.deepEqual(await page.evaluate(() => window.schedulingPreferences), {start:540,end:1020,showTime:false,inherited:true})
   await page.getByRole('button', { name: 'Invitations', exact: true }).click()
   await page.getByText('No invitations.', {exact:true}).waitFor()
   await page.evaluate(() => window.setMailBinding())

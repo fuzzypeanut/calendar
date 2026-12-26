@@ -317,6 +317,7 @@ paths:
                 start: { type: integer, minimum: 0, maximum: 1438 }
                 end: { type: integer, minimum: 1, maximum: 1439 }
                 showTime: { type: boolean }
+                inherit: { type: boolean, default: false, description: "Discard supplied hours and use inherited hours. Cannot combine with initialize." }
                 initialize: { type: boolean, default: false }
       responses:
         '200':
@@ -681,6 +682,7 @@ components:
       type: object
       required: [start, end, showTime]
       properties:
+        inherited: { type: boolean, default: false }
         start: { type: integer, minimum: 0, maximum: 1438, description: Local minutes after midnight }
         end: { type: integer, minimum: 1, maximum: 1439, description: Local minutes after midnight }
         showTime: { type: boolean }

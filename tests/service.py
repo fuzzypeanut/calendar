@@ -162,6 +162,15 @@ def changes():
     assert request(path="preferences", actor=OTHER) is None
     assert request({**preferences, "start": 600, "initialize": True}, path="preferences") == preferences
     assert request(path="preferences") == preferences
+    personal = {**preferences, "start": 600}
+    assert request(personal, path="preferences") == personal
+    reset = {**personal, "inherit": True}
+    request({**reset, "initialize": True}, path="preferences", expected=400)
+    inherited = {**preferences, "inherited": True}
+    assert request(reset, path="preferences") == inherited
+    assert request({**personal, "initialize": True}, path="preferences") == inherited
+    assert request(path="preferences") == inherited
+    assert request(preferences, path="preferences") == preferences
     key = str(uuid4())
     create = dict(operation="create", details=DETAILS)
     with ThreadPoolExecutor(max_workers=4) as pool:
