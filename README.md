@@ -12,6 +12,14 @@ This repository owns Calendar for [FuzzyPeanut](https://github.com/fuzzypeanut/f
 
 The first development slice includes day, week, month and agenda views, a mini-calendar, keyboard-editable event forms, quick creation, and pointer scheduling. The browser displays timed events in the browser's timezone. The editor retains each timed event's IANA zone and the selected occurrence of ambiguous fall-back times. Spring-forward gaps are rejected. All-day events use an exclusive end date.
 
+## Working hours and the current-time indicator
+
+Open **Calendar settings → Working hours** to set local start and end times. **Use inherited hours** removes your schedule while keeping your time indicator choice. A server or organization lock temporarily takes precedence over a saved schedule. The dialog shows where managed hours come from and keeps the indicator editable. Meeting suggestions refresh the schedule before opening. With no selected hours, Calendar uses 09:00–17:00.
+
+The [settings v1 endpoints](calendar.openapi.yaml) use the signed personal route. Management and diagnosis additionally require the administrative Gateway and a separate permission check. The server layer is a singleton in Calendar's database. The organization and member identifiers come from the delegation. A diagnostic request names an existing member of that organization and returns only sourced scheduling settings. Calendar records the administrator, organization, member and time without recording diagnostic values.
+
+Send working hours as an override, for example `{"value":"08:30-16:30","locked":false}`. The start must precede the end within the same day. Only the server and organization can lock hours. The indicator takes a personal boolean. Send `null` to clear a choice or omit the key to leave it unchanged. An exact retry of the same settings request returns the original revision and snapshot. Legacy preferences use the same data and advance the personal revision.
+
 ## Develop and test
 
 You need Docker (with Compose), bash, git and tar. Everything else runs in pinned containers.

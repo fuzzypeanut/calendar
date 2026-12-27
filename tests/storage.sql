@@ -12,6 +12,23 @@
 \ir ../migrations/0011_calendar_subscriptions.sql
 \ir ../migrations/0012_caldav_resource_names.sql
 \ir ../migrations/0013_resource_booking.sql
+INSERT INTO calendar_scheduling_preferences VALUES ('upgrade', gen_random_uuid(), 600, 660, false);
+\ir ../migrations/0014_inherited_hours.sql
+\ir ../migrations/0015_settings.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM calendar_scheduling_preferences WHERE organization_id = 'upgrade'
+                   AND work_start = 600 AND work_end = 660 AND NOT show_time AND revision = 0) THEN
+        RAISE EXCEPTION 'upgrade changed personal preferences';
+    END IF;
+    BEGIN
+        UPDATE calendar_scheduling_preferences SET work_start = NULL WHERE organization_id = 'upgrade';
+        RAISE EXCEPTION 'accepted incomplete working hours';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+END $$;
+DELETE FROM calendar_scheduling_preferences WHERE organization_id = 'upgrade';
+
 
 INSERT INTO calendar_events (organization_id, owner_id, id, details, timed)
 SELECT organization, owner, gen_random_uuid(), '{}', tstzrange(start_time, start_time + interval '1 hour')

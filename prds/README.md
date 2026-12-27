@@ -4,7 +4,7 @@ Product requirements for Calendar. They were moved here from the [platform repos
 
 ## Open
 
-- [0070 Calendar: settings levels](Todo/0070-calendar-settings-levels.md)
+None.
 
 ## Done
 
@@ -14,6 +14,7 @@ Product requirements for Calendar. They were moved here from the [platform repos
 - [0012 Native Calendar](Done/0012-calendar-proposal.md)
 - [0056 Google Calendar and Outlook Calendar migration](Done/0056-calendar-provider-migration.md)
 - [0057 Enterprise Calendar resource booking](Done/0057-calendar-resource-booking.md)
+- [0070 Calendar: settings levels](Done/0070-calendar-settings-levels.md)
 
 ## Conventions
 
