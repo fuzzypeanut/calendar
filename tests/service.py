@@ -64,7 +64,8 @@ def prepare():
         workload: {"public_key_file": "/fixture/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
     write("audit-trust", {"calendar-audit-fixture": {
         "public_key_file": "/fixture/calendar-audit-fixture.pub", "scopes": ["audit:write"]}})
-    write("ceiling", {"allow": [ACTION, ADMIN]})
+    settings_actions = ["platform.settings.server.manage", "platform.settings.organization.manage", "platform.settings.diagnose"]
+    write("ceiling", {"allow": [ACTION, ADMIN, *settings_actions]})
     for org in (ORG, "different-organization"):
         resource = dict(organizationId=org, owner=PLUGIN, type="platform.route", id="personal",
                         capabilityVersion="1.0.0")
@@ -83,6 +84,12 @@ def prepare():
                                     "visibleGroups": {"calendar-team": "Calendar team"}}
     policy["groups"]["calendar-team"] = {}
     policy["members"][OTHER]["groupIds"] = ["calendar-team"]
+    policy["organization"]["allow"].extend(settings_actions)
+    policy["members"][ACTOR]["scopes"]["allow"].extend(settings_actions)
+    org_resource = dict(organizationId=ORG, owner="fp.authorization", type="platform.organization",
+                        id=ORG, capabilityVersion="1.0.0")
+    policy["entitlements"].extend(dict(actorId=ACTOR, action=name, effect="allow", resource=org_resource)
+                                  for name in settings_actions)
     policy["organization"]["allow"].append(ADMIN)
     policy["members"][ACTOR]["scopes"]["allow"].append(ADMIN)
     policy["entitlements"].append(dict(actorId=ACTOR, action=ADMIN, effect="allow",
@@ -114,10 +121,10 @@ def proof(org, actor, *, management=False, **device_claims):
 
 
 def request(change=None, *, revision=None, key=None, org=ORG, actor=ACTOR, expected=200, path=None, query=None,
-            management=False, device=None):
+            management=False, device=None, method=None, extra_headers=None):
     tls = ssl.create_default_context(cafile=ROOT / "ca.crt")
     tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **(extra_headers or {})}
     if actor:
         headers["Authorization"] = "Bearer " + proof(org, actor, management=management, **(device or {}))
     if change:
@@ -127,7 +134,7 @@ def request(change=None, *, revision=None, key=None, org=ORG, actor=ACTOR, expec
     target = PATH if path is None else PATH.rsplit("/", 1)[0] + "/" + path
     target += (RANGE if change is None and path is None else "") if query is None else query
     try:
-        response = urlopen(Request(target, headers=headers, data=json.dumps(change).encode() if change else None),
+        response = urlopen(Request(target, method=method, headers=headers, data=json.dumps(change).encode() if change else None),
                            context=tls, timeout=5)
     except HTTPError as error:
         response = error
@@ -146,6 +153,116 @@ def ready():
         except URLError:
             time.sleep(.5)
     raise RuntimeError("Calendar did not become ready")
+
+
+def settings_levels():
+    hours, indicator = PLUGIN + ".working-hours", PLUGIN + ".current-time-indicator"
+    personal, effective = "settings/personal", "settings/effective"
+    server, organization = "settings/server", "settings/organization"
+    diagnosis = "settings/diagnosis/" + OTHER
+    samples = {"Effective": [], "Diagnosis": [], "Write": [], "Snapshot": []}
+
+    def read(path, change=None, expected=200, actor=ACTOR, headers=None):
+        return request(change, method="PUT" if change else "GET", path=path, expected=expected, actor=actor,
+                       extra_headers=headers, device={"delegated_by": "admin-gateway"})
+
+    def layer(text, locked=False):
+        return {"value": text, "locked": locked}
+
+    def proposal(revision, value):
+        return {"requestId": str(uuid4()), "revision": revision, "values": {hours: value}}
+
+    def check(text, source, locked=False, show=None):
+        # Compare the complete projection, including absence of private event and availability data.
+        chosen = None if text is None else dict(layer(text, locked), source=source)
+        flag = None if show is None else dict(value=show, source="personal")
+        result = {"values": {hours: chosen, indicator: flag}}
+        samples["Effective"].append(request(path=effective, actor=OTHER))
+        samples["Diagnosis"].append(read(diagnosis))
+        assert samples["Diagnosis"][-1] == samples["Effective"][-1] == result
+        if text:
+            def minute(raw):
+                h, m = raw.split(":")
+                return int(h) * 60 + int(m)
+            start, end = map(minute, text.split("-"))
+            saved = request(path="preferences", actor=OTHER)
+            assert (saved["start"], saved["end"], saved.get("locked", False)) == (start, end, locked)
+            assert saved.get("inherited", False) == (source != "personal")
+            assert saved.get("source") == (None if source == "personal" else source)
+
+    for path in (server, organization, diagnosis):
+        request(path=path, expected=403)
+        read(path, actor=OTHER, expected=403)
+    read("settings/diagnosis/" + str(uuid4()), expected=403)
+    request(path=effective, actor=None, expected=401)
+    assert read(server) == read(organization) == request(path=personal, actor=OTHER) == {"revision": 0, "values": {}}
+    check(None, None)
+    # ACTOR already owns a private event. Its title, calendars and availability cannot appear here.
+    assert read("settings/diagnosis/" + ACTOR) == {"values": {
+        hours: dict(layer("09:00-17:00"), source="personal"),
+        indicator: {"value": False, "source": "personal"}}}
+    for value in ("09:00-17:00", layer("09:60-11:00"), layer("9:00-10:00"), layer("18:00-09:00"), layer(7)):
+        read(server, proposal(0, value), 400)
+    read(server, {**proposal(0, None), "values": {indicator: False}}, 400)
+    first = proposal(0, layer("08:00-16:00"))
+    request(first, path=server, method="PUT", expected=403)
+    original = read(server, first)
+    assert original == {"revision": 1, "values": first["values"]}
+    assert read(server, proposal(0, None), 409) == {"code": "STALE_REVISION"}
+    assert read(server, {**first, "values": {hours: None}}, 409) == {"code": "REQUEST_ID_REUSED"}
+    read(server, first, 403, actor=OTHER)
+    check("08:00-16:00", "server")
+    assert read(organization, headers={"X-FP-Include-Inherited": "server"})["inherited"] == first["values"]
+    read(organization, proposal(0, layer("09:30-17:30")))
+    check("09:30-17:30", "organization")
+    read(organization, proposal(1, layer("09:45-17:45")))
+    check("09:45-17:45", "organization")
+    # The existing member's earlier choice remains independent.
+    assert request(path="preferences") == dict(start=540, end=1020, showTime=False)
+    request(proposal(0, layer("07:00-15:00", True)), path=personal, method="PUT", actor=OTHER, expected=400)
+    choice = proposal(0, layer("07:00-15:00"))
+    choice["values"][indicator] = False
+    receipt = request(choice, path=personal, method="PUT", actor=OTHER)
+    check("07:00-15:00", "personal", show=False)
+    read(organization, proposal(2, layer("10:00-18:00", True)))
+    check("10:00-18:00", "organization", True, False)
+    request(proposal(1, None), path=personal, method="PUT", actor=OTHER, expected=403)
+    legacy = dict(start=600, end=1080, showTime=True)
+    request(legacy, path="preferences", actor=OTHER, expected=403)
+    request(dict(legacy, inherit=True), path="preferences", actor=OTHER, expected=403)
+    request(dict(legacy, indicatorOnly=True), path="preferences", actor=OTHER)
+    assert request(choice, path=personal, method="PUT", actor=OTHER) == receipt
+    assert request(path=personal, actor=OTHER) == {"revision": 2, "values": {hours: choice["values"][hours], indicator: True}}
+    read(server, proposal(1, layer("08:15-16:15", True)))
+    check("08:15-16:15", "server", True, True)
+    read(organization, proposal(3, None), 403)
+    assert read(server, first) == original
+    read(server, proposal(2, layer("08:15-16:15")))
+    check("10:00-18:00", "organization", True, True)
+    read(organization, proposal(3, layer("10:00-18:00")))
+    check("07:00-15:00", "personal", show=True)
+    request(proposal(2, None), path=personal, method="PUT", actor=OTHER)
+    check("10:00-18:00", "organization", show=True)
+    read(organization, proposal(4, None))
+    check("08:15-16:15", "server", show=True)
+    read(server, proposal(3, None))
+    check(None, None, show=True)
+    # One writer wins the same revision. A rejected multi-key update cannot change the indicator.
+    bad = proposal(3, layer("24:00-25:00"))
+    bad["values"] = {indicator: False, **bad["values"]}
+    request(bad, path=personal, method="PUT", actor=OTHER, expected=400)
+    assert request(path=personal, actor=OTHER) == {"revision": 3, "values": {indicator: True}}
+    def clear(_):
+        return request({**proposal(3, None), "values": {indicator: None}}, path=personal,
+                       method="PUT", actor=OTHER, expected=(200, 409))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = list(pool.map(clear, range(2)))
+    assert {"code": "STALE_REVISION"} in outcomes and {"revision": 4, "values": {}} in outcomes
+    check(None, None)
+    samples["Write"].extend([first, choice])
+    samples["Snapshot"].extend([original, receipt, read(organization)])
+    write("settings-responses.json", samples)
+    print("PASS Calendar settings, effective hours, locks, restoration, authorization, replay and minimal diagnosis")
 
 
 def changes():
@@ -176,6 +293,7 @@ def changes():
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda _: request(create, key=key), range(4)))
     created = results[0]
+    settings_levels()
     assert all(result == created for result in results)
     request(dict(operation="create", details={**DETAILS, "title": "Different intent"}), key=key, expected=409)
     assert request(actor=OTHER) == []

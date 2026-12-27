@@ -78,6 +78,7 @@ source "$platform/components/deploy/tests/sharing-identity-stub.sh"
 (cd "$platform" && start_sharing_identity "$root" "$project" "$network" "$postgres" "$python")
 docker run -d --name "$project-authorization" --network "$network" --network-alias fp-client \
     --user 999:999 -v "$root/client:/run/fp:ro" -v "$root/client:/fixture:ro" -e FP_DATABASE_URL_FILE=/run/fp/authorization-runtime \
+    -e FP_DELEGATION_ISSUER=identity-fixture -e FP_SETTINGS_GATEWAY_ISSUER=admin-gateway -e FP_SETTINGS_ADMIN_ORGANIZATION=calendar-test \
     -e FP_SHARING_DIRECTORY_ADMISSION_FILE=/run/fp/sharing-admission.json -e FP_SHARING_IDENTITY_ORIGIN=https://identity:8443 \
     -e FP_SHARING_IDENTITY_CA_FILE=/run/fp/ca.crt -e FP_SHARING_IDENTITY_KEY_FILE=/run/fp/sharing-identity.key \
     -e FP_SHARING_CURSOR_KEY_FILE=/run/fp/sharing-cursor.key \
@@ -101,6 +102,21 @@ docker run -d --name "$project-api" --network "$network" --network-alias client 
     -v "$root/client:/fixture:ro" "${egress[@]}" "$CALENDAR_IMAGE" >/dev/null
 docker stop "$project-audit" >/dev/null
 fixture changes
+# Feed only synthetic settings snapshots into the pinned platform contract runner.
+# No workload credentials or deployment files are mounted into this container.
+docker run --rm --network bridge -v "$root/client/settings-responses.json:/responses.json:ro" \
+    -v "$platform/contracts:/contracts:ro" -v "$PWD/tests:/tests:ro" "$python" sh -ec '
+    pip install -q --disable-pip-version-check --no-cache-dir --require-hashes -r /tests/manifest-requirements.lock >/dev/null
+    PYTHONPATH=/contracts/conformance python -B /tests/settings_contract.py'
+compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    exec psql -XAt -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL' | grep -qx t
+SELECT count(*) > 0 AND bool_and(organization='calendar-test'
+    AND actor='bffffa2f-48e8-4113-9d7c-d0c24c34b64e' AND member IN ('46de3c9a-04d8-41ce-a54e-dde67e4dcbac', actor))
+    AND NOT has_table_privilege('calendar_settings_diagnosis', 'UPDATE, DELETE')
+    AND NOT has_table_privilege('calendar_settings_receipt', 'UPDATE, DELETE')
+FROM calendar_settings_diagnosis;
+SQL
+echo "PASS Calendar diagnoses record only authorized members and the runtime cannot rewrite history"
 docker restart "$project-api" >/dev/null
 fixture after-restart
 if [[ -n "${CALENDAR_UPGRADE_IMAGE:-}" ]]; then

@@ -103,8 +103,9 @@ const server = createServer(async (request, response) => {
           }
           if (path === '/preferences') {
             if (options?.method === 'POST') {
-              const {start, end, showTime, inherit} = JSON.parse(options.body)
-              window.schedulingPreferences = inherit ? {start:540,end:1020,showTime,inherited:true} : {start, end, showTime}
+              const {start, end, showTime, inherit, indicatorOnly} = JSON.parse(options.body)
+              window.schedulingPreferences = indicatorOnly ? {...window.schedulingPreferences,showTime}
+                : inherit ? {start:480,end:540,showTime,inherited:true,locked:true,source:'organization'} : {start, end, showTime}
             }
             return window.schedulingPreferences ?? null
           }
@@ -255,7 +256,21 @@ try {
   await page.getByRole('button', { name: 'Working hours', exact: true }).click()
   await page.getByRole('button', { name: 'Use inherited hours' }).click()
   await page.getByRole('dialog', {name:'Working hours'}).waitFor({state:'hidden'})
-  assert.deepEqual(await page.evaluate(() => window.schedulingPreferences), {start:540,end:1020,showTime:false,inherited:true})
+  assert.deepEqual(await page.evaluate(() => window.schedulingPreferences), {start:480,end:540,showTime:false,inherited:true,locked:true,source:'organization'})
+  await page.getByRole('button', { name: 'Find a meeting time', exact: true }).click()
+  await assistance.getByRole('button', {name:'08:00', exact:true}).click()
+  assert.match(await page.getByLabel('Start', {exact:true}).inputValue(), /T08:00/)
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await page.getByRole('button', { name: 'Working hours', exact: true }).click()
+  await page.getByText('Your administrator has locked working hours.', {exact:false}).waitFor()
+  await page.getByText('Hours from your organization.').waitFor()
+  assert.ok(await page.getByLabel('Working day starts').isDisabled())
+  assert.ok(await page.getByLabel('Working day ends').isDisabled())
+  assert.equal(await page.getByRole('button', {name:'Use inherited hours'}).count(), 0)
+  await page.getByLabel('Show current-time indicator').check()
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('dialog', {name:'Working hours'}).waitFor({state:'hidden'})
+  assert.deepEqual(await page.evaluate(() => window.schedulingPreferences), {start:480,end:540,showTime:true,inherited:true,locked:true,source:'organization'})
   await page.getByRole('button', { name: 'Invitations', exact: true }).click()
   await page.getByText('No invitations.', {exact:true}).waitFor()
   await page.evaluate(() => window.setMailBinding())

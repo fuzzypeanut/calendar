@@ -35,13 +35,14 @@ assert manifest["dependencies"] == [{"id": "org.fuzzypeanut.contacts", "range": 
 consumed = {c["id"]: c["optional"] for c in manifest["capabilities"]["consumed"]}
 assert consumed == {"org.fuzzypeanut.contacts.lookup": True, "org.fuzzypeanut.mail.scheduling": True}, consumed
 route, management = manifest["registrations"]["routes"]
+assert route["methods"] == ["GET", "POST", "PUT"], "settings v1 needs PUT on the signed personal route"
 assert management == {"id": "administration", "prefix": route["prefix"] + "/admin", "methods": ["GET", "POST"],
                       "permission": manifest["id"] + ".administer", "service": "api", "contract": route["contract"]}
 settings = {item["id"]: item for item in manifest["settings"]}
 assert settings == {
     "org.fuzzypeanut.calendar.working-hours": {
         "id": "org.fuzzypeanut.calendar.working-hours", "title": "Working hours",
-        "description": "Default working hours for event scheduling and availability.",
+        "description": "Local working hours for event scheduling and availability, in HH:MM-HH:MM format (for example, 09:00-17:00).",
         "levels": ["server", "organization", "personal"], "type": "text", "rule": "override"},
     "org.fuzzypeanut.calendar.current-time-indicator": {
         "id": "org.fuzzypeanut.calendar.current-time-indicator", "title": "Current-time indicator",

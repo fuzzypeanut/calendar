@@ -22,7 +22,7 @@
     overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
   } from './dates'
 
-  type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean}
+  type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean; locked?: boolean; source?: 'server' | 'organization'}
 
   type Scope = 'series' | 'occurrence' | 'following'
 
@@ -56,6 +56,8 @@
   let workingStart = $state('09:00')
   let workingEnd = $state('17:00')
   let inheritedHours = $state(true)
+  let hoursLocked = $state(false)
+  let hoursSource = $state<Preferences['source']>()
   let showTime = $state(true)
   let preferenceStart = $state('09:00')
   let preferenceEnd = $state('17:00')
@@ -106,17 +108,20 @@
     workingStart = timeInput(saved.start)
     workingEnd = timeInput(saved.end)
     inheritedHours = saved.inherited === true
+    hoursLocked = saved.locked === true
+    hoursSource = saved.source
     showTime = saved.showTime
   }
 
   function storePreferences(change: Preferences, initialize = false, inherit = false) {
     return context.request<Preferences>('/preferences', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({...change, initialize, inherit})
+      body: JSON.stringify({...change, initialize, inherit: inherit && !hoursLocked, indicatorOnly: hoursLocked && !initialize})
     })
   }
 
   async function loadPreferences(key: string, signal: AbortSignal) {
+    preferenceError = ''
     preferenceBusy = true
     try {
       let saved = await context.request<Preferences | null>('/preferences', {signal})
@@ -199,7 +204,12 @@
     try { localStorage.setItem(preferenceKey + '.dismissed', JSON.stringify([...acknowledged].slice(-250))) } catch {}
   }
 
-  function openPreferences() {
+  async function openSchedule(meeting: boolean) {
+    if (preferenceBusy) return
+    const key = preferenceKey
+    await loadPreferences(key, new AbortController().signal)
+    if (key !== preferenceKey || preferenceError) return
+    if (meeting) { calendarOptions = false; assistance = true; return }
     preferenceStart = workingStart
     preferenceEnd = workingEnd
     preferenceIndicator = showTime
@@ -621,7 +631,7 @@
       <Icon name="inbox" /> Invitations
       {#if pendingInvitations}<span class="count" aria-label={pendingInvitations + ' pending'}>{pendingInvitations}</span>{/if}
     </Button>
-    <Button variant="tertiary" onclick={() => { calendarOptions = false; assistance = true }}>
+    <Button variant="tertiary" disabled={preferenceBusy} onclick={() => openSchedule(true)}>
       <Icon name="meeting" /> Find a meeting time
     </Button>
     <Button variant="tertiary" onclick={() => { calendarOptions = false; booking = undefined; bookingOpen = true }}>
@@ -686,13 +696,14 @@
         </span>
         <Menu label="Calendar settings" iconOnly>
           {#snippet trigger()}<Icon name="settings" />{/snippet}
-          <Button variant="tertiary" onclick={openPreferences} disabled={preferenceBusy}>Working hours</Button>
+          <Button variant="tertiary" onclick={() => openSchedule(false)} disabled={preferenceBusy}>Working hours</Button>
           <Button variant="tertiary" onclick={() => importOpen = true}>Import calendar</Button>
           <Button variant="tertiary" onclick={openExport}>Export calendar</Button>
           <Button variant="tertiary" onclick={() => subscriptionsOpen = true}>Subscriptions</Button>
           <ConnectedDevices {context} calendars={calendars.filter(calendar => ['owner', 'manager', 'editor', 'full'].includes(calendar.access))} />
         </Menu>
       </Toolbar>
+      {#if preferenceError && !preferences}<p role="alert">{preferenceError}</p>{/if}
       {#if searchOpen}
         <div class="search-row">
           <input class="fp-input" type="search" aria-label="Find in date range" placeholder="Find in date range"
@@ -823,8 +834,10 @@
 
 <Dialog bind:open={preferences} title="Working hours">
   <form class="editor" onsubmit={event => { event.preventDefault(); void savePreferences() }}>
-    <label>Working day starts <input required type="time" bind:value={preferenceStart} /></label>
-    <label>Working day ends <input required type="time" bind:value={preferenceEnd} /></label>
+    {#if hoursLocked}<p>Your administrator has locked working hours. You can still change the current-time indicator.</p>{:else if inheritedHours}<p>Using inherited working hours.</p>{/if}
+    {#if hoursSource}<p>Hours from {hoursSource === 'server' ? 'the server' : 'your organization'}.</p>{/if}
+    <label>Working day starts <input disabled={hoursLocked} required type="time" bind:value={preferenceStart} /></label>
+    <label>Working day ends <input disabled={hoursLocked} required type="time" bind:value={preferenceEnd} /></label>
     {#if preferenceStart >= preferenceEnd}<p role="alert">Working hours must end after they start.</p>{/if}
     <label class="checkbox"><input type="checkbox" bind:checked={preferenceIndicator} /> Show current-time indicator</label>
     {#if preferenceError}<p role="alert">{preferenceError}</p>{/if}

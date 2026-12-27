@@ -8,6 +8,7 @@ mod interchange;
 mod interchange_import;
 mod mail_scheduling;
 mod preferences;
+mod settings;
 mod recurrence;
 mod routes;
 mod series;
@@ -291,6 +292,13 @@ async fn main() -> Result<()> {
         .route("/api/v1/plugins/org.fuzzypeanut.calendar/invitations", get(invitations::list).post(invitations::reply))
         .route("/api/v1/plugins/org.fuzzypeanut.calendar/mail-scheduling", get(mail_scheduling::list).post(mail_scheduling::prepare))
         .route("/api/v1/plugins/org.fuzzypeanut.calendar/mail-replies", get(mail_scheduling::cursor).post(mail_scheduling::replies))
+        .route(
+            settings::SERVER, get(settings::server).put(settings::set_server),
+        )
+        .route(settings::ORGANIZATION, get(settings::organization).put(settings::set_organization))
+        .route(settings::PERSONAL, get(settings::personal).put(settings::set_personal))
+        .route(settings::EFFECTIVE, get(settings::effective))
+        .route(settings::DIAGNOSIS, get(settings::diagnosis))
         .route(
             "/api/v1/plugins/org.fuzzypeanut.calendar/preferences",
             get(preferences::get).post(preferences::save),

@@ -14,10 +14,11 @@
 \ir ../migrations/0013_resource_booking.sql
 INSERT INTO calendar_scheduling_preferences VALUES ('upgrade', gen_random_uuid(), 600, 660, false);
 \ir ../migrations/0014_inherited_hours.sql
+\ir ../migrations/0015_settings.sql
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM calendar_scheduling_preferences WHERE organization_id = 'upgrade'
-                   AND work_start = 600 AND work_end = 660 AND NOT show_time) THEN
+                   AND work_start = 600 AND work_end = 660 AND NOT show_time AND revision = 0) THEN
         RAISE EXCEPTION 'upgrade changed personal preferences';
     END IF;
     BEGIN

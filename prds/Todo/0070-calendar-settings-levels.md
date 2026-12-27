@@ -4,7 +4,7 @@ Status: **In progress.** Applies [server, organization and personal settings (00
 
 ## Current state
 
-Calendar stores each member's working hours and current-time indicator on the server. It has no server or organization settings, so everyone starts from the same built-in hours.
+Calendar resolves working hours from the server, organization and member in its PostgreSQL database. The current-time indicator stays personal.
 
 ## Settings
 
@@ -37,9 +37,30 @@ Blocked senders are Mail's setting. Mail does not pass on meeting replies from t
 | K-4 | Clear both hours together while retaining the personal indicator and preventing stale browser imports | tests/service.py and tests/browser.mjs |
 | K-6 | Relax both hour columns without rewriting existing preferences | tests/storage.sql |
 
-The inherited hours currently use the built-in schedule. Organization and server resolution remain open.
+The first increment used the built-in schedule for inherited hours. The managed settings increment below adds organization and server resolution.
 
 On 2026-12-26, `bash tests/compat.sh pinned service` passed against platform
 `7a544f2fa257a064e6289658fcb2cdf419e712e7`, including migration and preference tests.
 `docker build -f Web.Dockerfile --target browser .` passed the Chromium reset fixture.
 Registry installation and hosted CI remain unverified.
+
+## Managed settings and diagnosis
+
+| Criterion | Implementation | Regression check |
+| --- | --- | --- |
+| K-1 | Signed personal route admits GET, PUT and POST. Settings v1 implements all five paths with delegated permission checks, scoped revisions and replay receipts. | `tests/manifest.sh`, `tests/settings_contract.py` and `tests/service.py` |
+| K-2 | Resolve override layers under a shared server policy lock. Preserve dormant choices on both higher-level locks and reject conflicting writes through either API. | `settings_levels` exercises changes, resets, nested locks, unlocking and indicator-only updates. |
+| K-3 | Return the effective hours from the existing preferences endpoint. Refresh before opening the dialog or suggesting meetings. | `tests/browser.mjs` checks both the personal and inherited meeting start times. |
+| K-4 | Reset the personal hours in one action. With a lock in force, explain the source, disable the time fields and allow changing only the indicator. | Chromium and service tests |
+| K-5 | Check separate diagnosis permission and organization membership before reading the target. Return only the effective hours and indicator. Record metadata in an append-only table. | `tests/service.py` compares complete responses. `tests/run-service.sh` checks the audit rows and runtime privileges. |
+| K-6 | Migration 0015 keeps stored values, including an explicit false indicator, and starts existing preferences at revision zero. | `tests/storage.sql` upgrades an existing member through 0014 and 0015. |
+
+The text override uses two local 24-hour times in `HH:MM-HH:MM` form. With no selected value, settings v1 returns null and scheduling uses 09:00–17:00. A managed schedule applies to a new member before that member stores anything. Settings readers and writers share the same personal row as the original preferences API.
+
+### Local verification on 2026-12-26
+
+- The pinned AMD64 Rust build and all 16 unit tests passed. `bash tests/run-storage.sh` preserved the previous schedule and indicator at revision zero.
+- `docker build -f Web.Dockerfile --target browser .` passed with zero Svelte errors or warnings. The production bundle printed a Rollup annotation warning. Chromium checked a personal meeting slot, the inherited slot, lock source and indicator-only saving.
+- `tests/manifest.sh` validated the built module with the pinned platform schema and the Contacts contract. The route check requires PUT in addition to the original methods.
+- The mTLS service run passed the new settings tests against PostgreSQL and real Authorization. The pinned platform settings fixtures and validation of live PUTs, snapshots, effective responses and diagnoses passed. Two simultaneous personal writes at the same revision produced one accepted update and one stale refusal. The runtime could neither change nor erase the diagnosis rows or receipts.
+- The local Docker daemon could not assemble the final scratch layers after compilation. The service test used the current Calendar binary and Authorization compiled at the pinned platform commit, mounted read-only into an existing test image, with a prebuilt Audit service. The normal image assembly, Registry installation, deployed multi-organization behavior and hosted CI remain unverified.

@@ -22,7 +22,7 @@
   }]},
   "settings": [
     {"id": "org.fuzzypeanut.calendar.working-hours", "title": "Working hours",
-     "description": "Default working hours for event scheduling and availability.",
+     "description": "Local working hours for event scheduling and availability, in HH:MM-HH:MM format (for example, 09:00-17:00).",
      "levels": ["server", "organization", "personal"], "type": "text", "rule": "override"},
     {"id": "org.fuzzypeanut.calendar.current-time-indicator", "title": "Current-time indicator",
      "description": "Show the current time indicator in Calendar.",
@@ -60,7 +60,7 @@
   "registrations": {
     "routes": [{
       "id": "personal", "prefix": "/api/v1/plugins/org.fuzzypeanut.calendar",
-      "service": "api", "methods": ["GET", "POST"], "permission": "org.fuzzypeanut.calendar.personal",
+      "service": "api", "methods": ["GET", "POST", "PUT"], "permission": "org.fuzzypeanut.calendar.personal",
       "contract": {"path": "/calendar.openapi.yaml", "digest": "${contractDigest}"}
     }, {
       "id": "administration", "prefix": "/api/v1/plugins/org.fuzzypeanut.calendar/admin",
