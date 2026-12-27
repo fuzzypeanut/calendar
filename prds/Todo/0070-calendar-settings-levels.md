@@ -63,10 +63,16 @@ One Calendar deployment serves the organization in its configuration. `tests/ser
 
 The text override uses two local 24-hour times in `HH:MM-HH:MM` form. With no selected value, settings v1 returns null and scheduling uses 09:00–17:00. A managed schedule applies to a new member before that member stores anything. Settings readers and writers share the same personal row as the original preferences API.
 
-### Local verification on 2026-12-26
+Working hours have two readers: the day view's initial scroll position and meeting suggestions. Both take the hours from `/preferences`, which returns the effective value. The Rust service has no other reader.
 
-- The pinned AMD64 Rust build and all 16 unit tests passed. `bash tests/run-storage.sh` preserved the previous schedule and indicator at revision zero.
-- `docker build -f Web.Dockerfile --target browser .` passed with zero Svelte errors or warnings. The production bundle printed a Rollup annotation warning. Chromium checked a personal meeting slot, the inherited slot, lock source and indicator-only saving.
-- `tests/manifest.sh` validated the built module with the pinned platform schema and the Contacts contract. The route check requires PUT in addition to the original methods.
-- The mTLS service run passed the new settings tests against PostgreSQL and real Authorization. The pinned platform settings fixtures and validation of live PUTs, snapshots, effective responses and diagnoses passed. Two simultaneous personal writes at the same revision produced one accepted update and one stale refusal. The runtime could neither change nor erase the diagnosis rows or receipts.
-- The local Docker daemon could not assemble the final scratch layers after compilation. The service test used the current Calendar binary and Authorization compiled at the pinned platform commit, mounted read-only into an existing test image, with a prebuilt Audit service. The normal image assembly, Registry installation, deployed multi-organization behavior and hosted CI remain unverified.
+### Verification on 2026-12-27
+
+`bash tests/compat.sh pinned service` and `bash tests/compat.sh pinned browser` passed on AMD64 with images built from this branch, against platform `7a544f2fa257a064e6289658fcb2cdf419e712e7`. They cover every criterion above. The service run also checks that a lock refuses the import from an older browser and leaves no personal row behind. `bash tools/licenses.sh` left the inventory unchanged.
+
+### Platform dependencies
+
+These are platform [0066](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) work. No criterion here needs them.
+
+- Administrators can reach the server, organization and diagnosis routes only through the administrative Gateway: open platform pull requests [#204](https://github.com/fuzzypeanut/fuzzypeanut/pull/204) and [#211](https://github.com/fuzzypeanut/fuzzypeanut/pull/211), with their pages in [#207](https://github.com/fuzzypeanut/fuzzypeanut/pull/207) and [#212](https://github.com/fuzzypeanut/fuzzypeanut/pull/212). Until those merge, the service suite is the only caller.
+- The optional `X-FP-Include-Inherited` header follows [#209](https://github.com/fuzzypeanut/fuzzypeanut/pull/209).
+- Calendar records each diagnosis in `calendar_settings_diagnosis`. Delivery to Audit and showing the record to the member (S-9) wait for the platform's decision.

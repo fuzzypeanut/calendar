@@ -8,10 +8,10 @@ mod interchange;
 mod interchange_import;
 mod mail_scheduling;
 mod preferences;
-mod settings;
 mod recurrence;
 mod routes;
 mod series;
+mod settings;
 mod sharing;
 mod subscriptions;
 

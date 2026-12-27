@@ -218,8 +218,11 @@ def settings_levels():
     read(server, first, 403, actor=OTHER)
     check("08:00-16:00", "server")
     assert read(organization, headers={"X-FP-Include-Inherited": "server"})["inherited"] == first["values"]
-    read(organization, proposal(0, layer("09:30-17:30")))
-    check("09:30-17:30", "organization")
+    read(organization, proposal(0, layer("09:30-17:30", True)))
+    check("09:30-17:30", "organization", True)
+    # A lock also refuses the import from an older browser, and the refusal leaves no personal row behind.
+    request(dict(start=390, end=870, showTime=True, initialize=True), path="preferences", actor=OTHER, expected=403)
+    assert request(path="preferences", actor=OTHER)["unsaved"] is True
     read(organization, proposal(1, layer("09:45-17:45")))
     check("09:45-17:45", "organization")
     # The existing member's earlier choice remains independent.
