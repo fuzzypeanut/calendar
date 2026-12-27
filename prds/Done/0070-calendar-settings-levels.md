@@ -1,6 +1,6 @@
 # PRD 0070 — Calendar: settings levels
 
-Status: **In progress.** Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Calendar. The [Calendar PRD](../Done/0012-calendar-proposal.md) holds the shared context.
+Status: **Done** in [Calendar #26](https://github.com/fuzzypeanut/calendar/pull/26). The [service and browser suites](https://github.com/fuzzypeanut/calendar/actions/runs/52092017617) and the [signed installation](https://github.com/fuzzypeanut/calendar/actions/runs/52092017716) passed on AMD64. Applies [server, organization and personal settings (0066)](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0066-settings-levels.md) to Calendar. The [Calendar PRD](0012-calendar-proposal.md) holds the shared context.
 
 ## Current state
 
@@ -42,7 +42,7 @@ The first increment used the built-in schedule for inherited hours. The managed 
 On 2026-12-26, `bash tests/compat.sh pinned service` passed against platform
 `7a544f2fa257a064e6289658fcb2cdf419e712e7`, including migration and preference tests.
 `docker build -f Web.Dockerfile --target browser .` passed the Chromium reset fixture.
-Registry installation and hosted CI remain unverified.
+Registry installation and hosted CI were verified on 2026-12-27.
 
 ## Managed settings and diagnosis
 
