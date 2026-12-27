@@ -18,6 +18,9 @@ pub(crate) struct Preferences {
     locked: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<fuzzypeanut_sdk::settings::Level>,
+    /// No personal row exists, so the browser may still import a choice saved before the server stored them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unsaved: bool,
 }
 
 #[derive(Deserialize)]
@@ -59,6 +62,7 @@ fn effective(top: &Stored, local: &Stored, own: &Stored) -> Result<Preferences, 
         source,
         inherited: locked || own.work_start.is_none(),
         show_time: own.show_time.unwrap_or(true),
+        unsaved: false,
     })
 }
 
@@ -69,7 +73,9 @@ async fn load(app: &App, who: &crate::Claims) -> Result<Option<Preferences>, Fau
     if own.is_none() && top.work_start.is_none() && local.work_start.is_none() {
         return Ok(None);
     }
-    effective(&top, &local, &own.unwrap_or_default()).map(Some)
+    let unsaved = own.is_none();
+    let result = effective(&top, &local, &own.unwrap_or_default())?;
+    Ok(Some(Preferences { unsaved, ..result }))
 }
 
 pub(crate) async fn save(

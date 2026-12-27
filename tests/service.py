@@ -162,8 +162,8 @@ def settings_levels():
     diagnosis = "settings/diagnosis/" + OTHER
     samples = {"Effective": [], "Diagnosis": [], "Write": [], "Snapshot": []}
 
-    def read(path, change=None, expected=200, actor=ACTOR, headers=None):
-        return request(change, method="PUT" if change else "GET", path=path, expected=expected, actor=actor,
+    def read(path, change=None, expected=200, actor=ACTOR, headers=None, org=ORG):
+        return request(change, method="PUT" if change else "GET", path=path, expected=expected, actor=actor, org=org,
                        extra_headers=headers, device={"delegated_by": "admin-gateway"})
 
     def layer(text, locked=False):
@@ -195,6 +195,11 @@ def settings_levels():
         read(path, actor=OTHER, expected=403)
     read("settings/diagnosis/" + str(uuid4()), expected=403)
     request(path=effective, actor=None, expected=401)
+    # The same administrator cannot reach these settings through another organization.
+    for path in (server, organization, personal, effective, diagnosis):
+        read(path, expected=403, org="different-organization")
+    for path in (server, organization, personal):
+        read(path, proposal(0, layer("08:00-16:00")), 403, org="different-organization")
     assert read(server) == read(organization) == request(path=personal, actor=OTHER) == {"revision": 0, "values": {}}
     check(None, None)
     # ACTOR already owns a private event. Its title, calendars and availability cannot appear here.
@@ -220,19 +225,26 @@ def settings_levels():
     # The existing member's earlier choice remains independent.
     assert request(path="preferences") == dict(start=540, end=1020, showTime=False)
     request(proposal(0, layer("07:00-15:00", True)), path=personal, method="PUT", actor=OTHER, expected=400)
-    choice = proposal(0, layer("07:00-15:00"))
+    # A choice kept by an older browser is still imported once, although managed hours already apply.
+    imported = dict(start=390, end=870, showTime=True)
+    assert request(path="preferences", actor=OTHER)["unsaved"] is True
+    assert request({**imported, "initialize": True}, path="preferences", actor=OTHER) == imported
+    assert request({**imported, "start": 400, "initialize": True}, path="preferences", actor=OTHER) == imported
+    assert request(path="preferences", actor=OTHER) == imported
+    check("06:30-14:30", "personal", show=True)
+    choice = proposal(1, layer("07:00-15:00"))
     choice["values"][indicator] = False
     receipt = request(choice, path=personal, method="PUT", actor=OTHER)
     check("07:00-15:00", "personal", show=False)
     read(organization, proposal(2, layer("10:00-18:00", True)))
     check("10:00-18:00", "organization", True, False)
-    request(proposal(1, None), path=personal, method="PUT", actor=OTHER, expected=403)
+    request(proposal(2, None), path=personal, method="PUT", actor=OTHER, expected=403)
     legacy = dict(start=600, end=1080, showTime=True)
     request(legacy, path="preferences", actor=OTHER, expected=403)
     request(dict(legacy, inherit=True), path="preferences", actor=OTHER, expected=403)
     request(dict(legacy, indicatorOnly=True), path="preferences", actor=OTHER)
     assert request(choice, path=personal, method="PUT", actor=OTHER) == receipt
-    assert request(path=personal, actor=OTHER) == {"revision": 2, "values": {hours: choice["values"][hours], indicator: True}}
+    assert request(path=personal, actor=OTHER) == {"revision": 3, "values": {hours: choice["values"][hours], indicator: True}}
     read(server, proposal(1, layer("08:15-16:15", True)))
     check("08:15-16:15", "server", True, True)
     read(organization, proposal(3, None), 403)
@@ -241,23 +253,23 @@ def settings_levels():
     check("10:00-18:00", "organization", True, True)
     read(organization, proposal(3, layer("10:00-18:00")))
     check("07:00-15:00", "personal", show=True)
-    request(proposal(2, None), path=personal, method="PUT", actor=OTHER)
+    request(proposal(3, None), path=personal, method="PUT", actor=OTHER)
     check("10:00-18:00", "organization", show=True)
     read(organization, proposal(4, None))
     check("08:15-16:15", "server", show=True)
     read(server, proposal(3, None))
     check(None, None, show=True)
     # One writer wins the same revision. A rejected multi-key update cannot change the indicator.
-    bad = proposal(3, layer("24:00-25:00"))
+    bad = proposal(4, layer("24:00-25:00"))
     bad["values"] = {indicator: False, **bad["values"]}
     request(bad, path=personal, method="PUT", actor=OTHER, expected=400)
-    assert request(path=personal, actor=OTHER) == {"revision": 3, "values": {indicator: True}}
+    assert request(path=personal, actor=OTHER) == {"revision": 4, "values": {indicator: True}}
     def clear(_):
-        return request({**proposal(3, None), "values": {indicator: None}}, path=personal,
+        return request({**proposal(4, None), "values": {indicator: None}}, path=personal,
                        method="PUT", actor=OTHER, expected=(200, 409))
     with ThreadPoolExecutor(max_workers=2) as pool:
         outcomes = list(pool.map(clear, range(2)))
-    assert {"code": "STALE_REVISION"} in outcomes and {"revision": 4, "values": {}} in outcomes
+    assert {"code": "STALE_REVISION"} in outcomes and {"revision": 5, "values": {}} in outcomes
     check(None, None)
     samples["Write"].extend([first, choice])
     samples["Snapshot"].extend([original, receipt, read(organization)])

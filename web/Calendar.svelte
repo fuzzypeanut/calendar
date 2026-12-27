@@ -22,7 +22,7 @@
     overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
   } from './dates'
 
-  type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean; locked?: boolean; source?: 'server' | 'organization'}
+  type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean; locked?: boolean; source?: 'server' | 'organization'; unsaved?: boolean}
 
   type Scope = 'series' | 'occurrence' | 'following'
 
@@ -126,7 +126,8 @@
     try {
       let saved = await context.request<Preferences | null>('/preferences', {signal})
       if (signal.aborted) return
-      if (!saved && context.user?.actorId) {
+      // A lock refuses personal hours, so the earlier browser choice stays in this browser until it is unlocked.
+      if ((!saved || (saved.unsaved && !saved.locked)) && context.user?.actorId) {
         let stored
         try { stored = JSON.parse(localStorage.getItem(key) ?? 'null') } catch { /* Local storage is optional. */ }
         if (stored && /^([01]\d|2[0-3]):[0-5]\d$/.test(stored.start)

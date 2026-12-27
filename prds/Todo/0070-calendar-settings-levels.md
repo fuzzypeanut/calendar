@@ -55,6 +55,12 @@ Registry installation and hosted CI remain unverified.
 | K-5 | Check separate diagnosis permission and organization membership before reading the target. Return only the effective hours and indicator. Record metadata in an append-only table. | `tests/service.py` compares complete responses. `tests/run-service.sh` checks the audit rows and runtime privileges. |
 | K-6 | Migration 0015 keeps stored values, including an explicit false indicator, and starts existing preferences at revision zero. | `tests/storage.sql` upgrades an existing member through 0014 and 0015. |
 
+### Upgrade from browser-only preferences
+
+Older Calendar versions kept the hours in the browser. The preferences endpoint marks a member without a saved row as `unsaved`, so the browser still imports that earlier choice when managed hours already apply. Provisional, the more restrictive reading of K-2: while an administrator's lock is in force nothing is imported and the choice stays in the browser. If the member saves the indicator under the lock, a personal row exists from then on and the browser choice is no longer imported. `tests/service.py` and `tests/browser.mjs` cover the import with managed hours, and `tests/browser.mjs` the lock.
+
+One Calendar deployment serves the organization in its configuration. `tests/service.py` checks that every settings route refuses a delegation for another organization, including the administrator's.
+
 The text override uses two local 24-hour times in `HH:MM-HH:MM` form. With no selected value, settings v1 returns null and scheduling uses 09:00–17:00. A managed schedule applies to a new member before that member stores anything. Settings readers and writers share the same personal row as the original preferences API.
 
 ### Local verification on 2026-12-26

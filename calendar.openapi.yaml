@@ -794,6 +794,7 @@ components:
         inherited: { type: boolean, default: false }
         locked: { type: boolean, default: false }
         source: { type: string, enum: [server, organization], description: Level supplying managed hours }
+        unsaved: { type: boolean, default: false, description: "The member has no saved preferences. While hours are unlocked, a client may initialize them from an earlier local choice." }
         start: { type: integer, minimum: 0, maximum: 1438, description: Local minutes after midnight }
         end: { type: integer, minimum: 1, maximum: 1439, description: Local minutes after midnight }
         showTime: { type: boolean }

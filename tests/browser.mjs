@@ -83,7 +83,7 @@ const server = createServer(async (request, response) => {
       window.setContactsBinding = enabled => setBinding('org.fuzzypeanut.contacts.lookup', enabled)
       window.setMailBinding = () => setBinding('org.fuzzypeanut.mail.scheduling', true)
       await mount(document.querySelector('main'), {
-        organization: 'test', signal: controller.signal,
+        organization: 'test', signal: controller.signal, user: window.fixtureUser,
         subscribeOptionalCapabilities(listener) {
           subscribers.add(listener)
           listener({...bindings})
@@ -103,6 +103,7 @@ const server = createServer(async (request, response) => {
           }
           if (path === '/preferences') {
             if (options?.method === 'POST') {
+              window.preferenceWrites = [...window.preferenceWrites ?? [], JSON.parse(options.body)]
               const {start, end, showTime, inherit, indicatorOnly} = JSON.parse(options.body)
               window.schedulingPreferences = indicatorOnly ? {...window.schedulingPreferences,showTime}
                 : inherit ? {start:480,end:540,showTime,inherited:true,locked:true,source:'organization'} : {start, end, showTime}
@@ -447,6 +448,24 @@ try {
   assert.equal(await booking.getByRole('button', {name:'Manage resources'}).count(), 0)
   await page.keyboard.press('Escape')
   console.log('Calendar Chromium fixture passed room policy, conflict recovery, safe retry, all four views, rescheduling and cancellation.')
+  // Hours kept by an older browser are imported although managed hours apply, but never against a lock.
+  for (const locked of [false, true]) {
+    const upgrade = await browser.newPage({ timezoneId: 'UTC' })
+    upgrade.setDefaultTimeout(8000)
+    upgrade.on('pageerror', error => failures.push(error.message))
+    await upgrade.addInitScript(locked => {
+      window.fixtureUser = {actorId:'upgraded'}
+      window.schedulingPreferences = {start:480,end:540,showTime:true,inherited:true,source:'organization',unsaved:true,locked}
+      localStorage.setItem('fp.calendar.schedule.test.upgraded', JSON.stringify({start:'07:00',end:'15:00',showTime:false}))
+    }, locked)
+    await upgrade.goto('http://127.0.0.1:' + server.address().port)
+    await upgrade.getByRole('button', { name: 'Find a meeting time', exact: true }).click()
+    await upgrade.getByText(locked ? 'Working hours 08:00–09:00' : 'Working hours 07:00–15:00', {exact:true}).waitFor()
+    assert.deepEqual(await upgrade.evaluate(() => window.preferenceWrites ?? []), locked ? []
+      : [{start:420,end:900,showTime:false,initialize:true,inherit:false,indicatorOnly:false}])
+    assert.equal(await upgrade.evaluate(() => localStorage.getItem('fp.calendar.schedule.test.upgraded') !== null), locked)
+    await upgrade.close()
+  }
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
 } finally {
