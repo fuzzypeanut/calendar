@@ -61,7 +61,7 @@ def prepare():
     write("identity-names.json", {ACTOR: "Calendar owner", OTHER: "Calendar recipient"})
     write("authorization-trust", {"identity-fixture": {
         "public_key_file": "/fixture/identity-fixture.pub", "scopes": ["authorization:check"]},
-        workload: {"public_key_file": "/fixture/readiness.pub", "scopes": ["authorization:sharing-directory"]}})
+        workload: {"public_key_file": "/fixture/readiness.pub", "scopes": ["authorization:sharing-directory", "authorization:application-access"]}})
     write("audit-trust", {"calendar-audit-fixture": {
         "public_key_file": "/fixture/calendar-audit-fixture.pub", "scopes": ["audit:write"]}})
     settings_actions = ["platform.settings.server.manage", "platform.settings.organization.manage", "platform.settings.diagnose"]
@@ -786,6 +786,35 @@ def subscriptions():
     print("PASS projected HTTPS subscriptions, destination denial, no external redirect, read-only events and refresh interval")
 
 
+def subscription_access(step):
+    """Driven by subscription-access.sh."""
+    if step == "policies":
+        current = json.loads((ROOT / "policy-withdrawn").read_text())
+        write("policy-access-current", current)
+        mine = lambda rule: rule.get("actorId") == ACTOR and rule["action"] == ACTION
+        rule = next(filter(mine, current["entitlements"]))
+        write("policy-access-grant", {**current, "entitlements": [r for r in current["entitlements"] if not mine(r)]})
+        write("policy-access-denied", {**current, "entitlements": [*current["entitlements"], {**rule, "effect": "deny"}]})
+        removed = {**current, "members": {k: v for k, v in current["members"].items() if k != ACTOR},
+                   "entitlements": [r for r in current["entitlements"] if r.get("actorId") != ACTOR]}
+        if directory := current.get("sharing_directory"):
+            removed["sharing_directory"] = {**directory, "visibleAccounts": [a for a in directory["visibleAccounts"] if a != ACTOR]}
+        write("policy-access-member", removed)
+        write("policy-access-organization", {**current, "organization": {"allow": [a for a in current["organization"]["allow"] if a != ACTION]}})
+    elif step == "add":
+        request(dict(operation="add", id=str(uuid4()), name="Access fixture", url="https://fp-client:10443/calendar.ics", minutes=15), path="subscriptions")
+    elif step in ("disable", "enable"):
+        # The projection returns enabled accounts only. Written in place: the stub has this file mounted.
+        names = {ACTOR: "Calendar owner", OTHER: "Calendar recipient"}
+        if step == "disable":
+            del names[ACTOR]
+        (ROOT / "identity-names.json").write_text(json.dumps(names))
+    else:
+        item, = request(path="subscriptions")["items"]
+        assert item["paused"] is False
+        request(dict(operation="remove", id=item["id"]), path="subscriptions")
+
+
 def caldav():
     device = dict(device_protocol="caldav",device_books=["personal"])
     event = request(dict(operation="create",details=DETAILS))
@@ -1227,4 +1256,4 @@ def mail_scheduling():
 
 
 if __name__ == "__main__":
-    {"prepare": prepare, "changes": changes, "two-deployments": lambda: two_deployments(sys.argv[2]), "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
+    {"prepare": prepare, "changes": changes, "two-deployments": lambda: two_deployments(sys.argv[2]), "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "subscription-access": lambda: subscription_access(sys.argv[2]), "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()

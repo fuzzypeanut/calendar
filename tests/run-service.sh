@@ -231,7 +231,10 @@ SQL
             docker restart "$project-api" >/dev/null
             fixture provider-replay
         fi
-        if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then fixture subscriptions; fi
+        if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then
+            fixture subscriptions
+            source tests/subscription-access.sh
+        fi
         if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then
             fixture caldav
             fixture caldav-shared

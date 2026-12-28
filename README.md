@@ -130,6 +130,18 @@ variables. Refresh replaces the snapshot atomically and preserves the last
 good snapshot on failure. The subscribed calendar is read-only and private
 to its owning account.
 
+A subscription is refreshed without a request of its owner. Calendar therefore
+asks Authorization with its own workload key whether the owner may still use
+Calendar ([PRD 0098](https://github.com/fuzzypeanut/fuzzypeanut/blob/main/prds/Todo/0098-background-access.md)):
+before a download, while it runs and directly before the result is stored.
+Refreshes end within 5 seconds of a withdrawal, a disabled account included,
+with any number of replicas. The subscription and its events stay, the owner
+sees that refreshing is paused, and it resumes about a minute after access
+returns. Without an answer from Authorization nothing is refreshed either.
+`GET /health` reports `background.pausedMembers`, `deniedSince`,
+`unansweredChecks` and `lastCheckStatus`, and Calendar logs the same, without
+naming anyone.
+
 ## CalDAV development surface
 
 The selected-calendar credentials use the existing connected-device

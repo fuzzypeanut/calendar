@@ -3,7 +3,7 @@
   import Dialog from '../../design-system/src/Dialog.svelte'
   import type {Context} from './main'
 
-  type Item = {id:string;name:string;minutes:number;refreshedAt:string|null;lastError:string|null}
+  type Item = {id:string;name:string;minutes:number;refreshedAt:string|null;lastError:string|null;paused?:boolean}
   type Change =
     | {operation:'add';id:string;name:string;url:string;minutes:number}
     | {operation:'interval';id:string;minutes:number}
@@ -96,6 +96,7 @@
           <li>
             <strong>{item.name}</strong>
             <p>{item.refreshedAt ? 'Refreshed ' + new Date(item.refreshedAt).toLocaleString() : 'Waiting for first refresh'}</p>
+            {#if item.paused}<p role="status">Refreshing is paused. If this lasts, ask your administrator.</p>{/if}
             {#if item.lastError}<p role="status">{errors[item.lastError] ?? 'The refresh failed.'}</p>{/if}
             <form onsubmit={event => { event.preventDefault(); void save({operation:'interval',id:item.id,minutes:item.minutes}) }}>
               <label>Refresh interval for {item.name} <input bind:value={item.minutes} type="number" min="15" max="10080" required /></label>
