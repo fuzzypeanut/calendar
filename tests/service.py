@@ -211,7 +211,12 @@ def settings_levels():
     read(server, {**proposal(0, None), "values": {indicator: False}}, 400)
     first = proposal(0, layer("08:00-16:00"))
     request(first, path=server, method="PUT", expected=403)
+    started = time.monotonic()
     original = read(server, first)
+    # PRD 0066 S-10: scheduling, the member's settings and the diagnosis use the change.
+    check("08:00-16:00", "server")
+    assert time.monotonic() - started <= 5
+    print("PASS a server setting applies to new requests within five seconds")
     assert original == {"revision": 1, "values": first["values"]}
     assert read(server, proposal(0, None), 409) == {"code": "STALE_REVISION"}
     assert read(server, {**first, "values": {hours: None}}, 409) == {"code": "REQUEST_ID_REUSED"}
