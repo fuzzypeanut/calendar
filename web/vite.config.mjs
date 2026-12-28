@@ -1,5 +1,6 @@
 import {defineConfig} from 'vite'
 import {svelte, vitePreprocess} from '@sveltejs/vite-plugin-svelte'
+import {notices} from './notices.mjs'
 
 export default defineConfig({
   plugins:[svelte({preprocess:vitePreprocess({script:true})}), {
@@ -12,7 +13,7 @@ export default defineConfig({
       entry.code += '\nconst calendarStyles = ' + JSON.stringify(String(css[0].source)) + ';\n'
       delete bundle[css[0].fileName]
     }
-  }],
+  }, notices()],
   build:{
     lib:{entry:'web/main.ts',formats:['es'],fileName:()=>'main.js'},
     rollupOptions:{output:{inlineDynamicImports:true}}
