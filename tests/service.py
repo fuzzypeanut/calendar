@@ -69,10 +69,15 @@ def prepare():
     for org in (ORG, "different-organization"):
         resource = dict(organizationId=org, owner=PLUGIN, type="platform.route", id="personal",
                         capabilityVersion="1.0.0")
-        write(f"policy-{org}", dict(organization={"allow": [ACTION]}, groups={},
-              members={who: {"scopes": {"allow": [ACTION]}} for who in (ACTOR, OTHER)},
-              entitlements=[dict(actorId=who, action=ACTION, effect="allow", resource=resource)
-                            for who in (ACTOR, OTHER)]))
+        # The calendar owner administers both organizations.
+        place = dict(organizationId=org, owner="fp.authorization", type="platform.organization", id=org,
+                     capabilityVersion="1.0.0")
+        write(f"policy-{org}", dict(organization={"allow": [ACTION, *settings_actions]}, groups={},
+              members={ACTOR: {"scopes": {"allow": [ACTION, *settings_actions]}}, OTHER: {"scopes": {"allow": [ACTION]}}},
+              entitlements=[*(dict(actorId=who, action=ACTION, effect="allow", resource=resource)
+                              for who in (ACTOR, OTHER)),
+                            *(dict(actorId=ACTOR, action=name, effect="allow", resource=place)
+                              for name in settings_actions)]))
     resource = dict(organizationId=ORG, owner=PLUGIN, type="platform.route", id="personal",
                     capabilityVersion="1.0.0")
     write("group-admission.json", [dict(organizationId=ORG, action=ACTION, resource=resource,
@@ -84,12 +89,6 @@ def prepare():
                                     "visibleGroups": {"calendar-team": "Calendar team"}}
     policy["groups"]["calendar-team"] = {}
     policy["members"][OTHER]["groupIds"] = ["calendar-team"]
-    policy["organization"]["allow"].extend(settings_actions)
-    policy["members"][ACTOR]["scopes"]["allow"].extend(settings_actions)
-    org_resource = dict(organizationId=ORG, owner="fp.authorization", type="platform.organization",
-                        id=ORG, capabilityVersion="1.0.0")
-    policy["entitlements"].extend(dict(actorId=ACTOR, action=name, effect="allow", resource=org_resource)
-                                  for name in settings_actions)
     policy["organization"]["allow"].append(ADMIN)
     policy["members"][ACTOR]["scopes"]["allow"].append(ADMIN)
     policy["entitlements"].append(dict(actorId=ACTOR, action=ADMIN, effect="allow",
@@ -103,6 +102,8 @@ def prepare():
           authorizationOrigin="https://fp-client:8443", workloadIdentity="fp.workload." + "0" * 64,
           organization=ORG, audit=dict(origin="https://fp-client:9443", issuer="calendar-audit-fixture",
               key=encoded(run("pkey", "-in", "calendar-audit-fixture.pem", "-outform", "DER")))))
+    write("application-second.json", {**json.loads((ROOT / "application.json").read_text()),
+                                      "organization": "different-organization"})
 
 
 def proof(org, actor, *, management=False, **device_claims):
@@ -283,6 +284,70 @@ def settings_levels():
     samples["Snapshot"].extend([original, receipt, read(organization)])
     write("settings-responses.json", samples)
     print("PASS Calendar settings, effective hours, locks, restoration, authorization, replay and minimal diagnosis")
+
+
+def two_deployments(step):
+    """PRD 0066 S-4 and S-11: another organization's deployment on the same database shares only the server's values."""
+    hours, indicator = PLUGIN + ".working-hours", PLUGIN + ".current-time-indicator"
+    home, foreign = ("different-organization", ORG) if step == "second" else (ORG, "different-organization")
+    paths = {level: "settings/" + level for level in ("server", "organization", "personal")}
+
+    def call(path, change=None, expected=200, org=home, headers=None):
+        admin = path != paths["personal"] and path != "settings/effective"
+        return request(change, method="PUT" if change else "GET", path=path, expected=expected, org=org,
+                       actor=ACTOR if admin else OTHER, extra_headers=headers,
+                       device={"delegated_by": "admin-gateway"} if admin else None)
+
+    def save(level, values, expected=200):
+        revision = 0 if expected == 403 else call(paths[level])["revision"]
+        return call(paths[level], {"requestId": str(uuid4()), "revision": revision, "values": values}, expected)
+
+    def layer(text):
+        return {"value": text, "locked": False}
+
+    def effective():
+        result = call("settings/effective")
+        assert call("settings/diagnosis/" + OTHER) == result
+        return result["values"]
+
+    for attempt in range(40):
+        try:
+            call(paths["personal"])
+            break
+        except URLError:
+            if attempt == 39:
+                raise
+            time.sleep(.5)
+    # Both policies grant the administrator these routes, so each refusal is the deployment's own.
+    for path in (*paths.values(), "settings/effective", "settings/diagnosis/" + OTHER):
+        call(path, expected=403, org=foreign)
+    if step == "first":
+        save("server", {hours: layer("08:00-16:00")})
+        save("organization", {hours: layer("10:00-18:00")})
+        save("personal", {hours: layer("07:00-15:00"), indicator: False})
+    elif step == "second":
+        # The server's value already applies here, although this deployment was started after it was saved.
+        assert effective() == {hours: dict(layer("08:00-16:00"), source="server"), indicator: None}
+        assert call(paths["organization"], headers={"X-FP-Include-Inherited": "server"}) == {
+            "revision": 0, "values": {}, "inherited": {hours: layer("08:00-16:00")}}
+        assert call(paths["personal"]) == {"revision": 0, "values": {}}
+        # Only the installation's administrative organization manages the server level.
+        call(paths["server"], expected=403)
+        save("server", {hours: None}, 403)
+        save("organization", {hours: layer("11:00-19:00")})
+        assert effective()[hours] == dict(layer("11:00-19:00"), source="organization")
+        save("personal", {hours: layer("12:00-20:00"), indicator: True})
+        assert effective() == {hours: dict(layer("12:00-20:00"), source="personal"),
+                               indicator: {"value": True, "source": "personal"}}
+    else:
+        assert effective() == {hours: dict(layer("07:00-15:00"), source="personal"),
+                               indicator: {"value": False, "source": "personal"}}
+        save("personal", {hours: None, indicator: None})
+        assert effective()[hours] == dict(layer("10:00-18:00"), source="organization")
+        save("organization", {hours: None})
+        assert effective()[hours] == dict(layer("08:00-16:00"), source="server")
+        save("server", {hours: None})
+        print("PASS two deployments on one database share the server's working hours and nothing else")
 
 
 def changes():
@@ -1162,4 +1227,4 @@ def mail_scheduling():
 
 
 if __name__ == "__main__":
-    {"prepare": prepare, "changes": changes, "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
+    {"prepare": prepare, "changes": changes, "two-deployments": lambda: two_deployments(sys.argv[2]), "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()

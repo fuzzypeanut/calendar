@@ -28,7 +28,7 @@ YAML
 fi
 compose() { docker compose "${compose_args[@]}" "$@"; }
 cleanup() {
-    docker rm -f "$project-api" "$project-feed" "$project-authorization" "$project-audit" "$project-identity" >/dev/null 2>&1 || true
+    docker rm -f "$project-api" "$project-second" "$project-feed" "$project-authorization" "$project-audit" "$project-identity" >/dev/null 2>&1 || true
     compose down --volumes >/dev/null 2>&1 || true
     docker run --rm --network none -v "$root:/fixture" --entrypoint sh "$postgres" -ec 'find /fixture -mindepth 1 -delete'
     rmdir "$root"
@@ -36,10 +36,11 @@ cleanup() {
 trap cleanup EXIT
 docker run --rm --network none -v "$root:/fixtures" -v "$platform/components/deploy/tests:/tests:ro" \
     --entrypoint sh "$postgres" /tests/make-fixtures.sh
+target=()
 fixture() {
     local script=service
     if [[ "$1" == booking ]]; then script=resource_booking; shift; fi
-    docker run --rm --network "$network" --user 999:999 -v "$root/client:/fixture" \
+    docker run --rm --network "$network" --user 999:999 "${target[@]}" -v "$root/client:/fixture" \
         -v "$PWD/tests:/tests:ro" "$python" python -B "/tests/$script.py" "$@"
 }
 compose up -d --wait postgres
@@ -117,6 +118,17 @@ SELECT count(*) > 0 AND bool_and(organization='calendar-test'
 FROM calendar_settings_diagnosis;
 SQL
 echo "PASS Calendar diagnoses record only authorized members and the runtime cannot rewrite history"
+# A second deployment for another organization, on the same database. The fixture reaches it under the certificate's name.
+fixture two-deployments first
+docker run -d --name "$project-second" --network "$network" \
+    --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" \
+    -v "$root/client/application-second.json:/run/fp/workload/application.json:ro" \
+    -v "$root/client:/fixture:ro" "$CALENDAR_IMAGE" >/dev/null
+target=(--add-host "client:$(docker inspect --format "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}" "$project-second")")
+fixture two-deployments second || { docker logs "$project-second"; exit 1; }
+target=()
+fixture two-deployments after
+docker rm -f "$project-second" >/dev/null
 docker restart "$project-api" >/dev/null
 fixture after-restart
 if [[ -n "${CALENDAR_UPGRADE_IMAGE:-}" ]]; then
