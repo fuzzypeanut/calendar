@@ -214,7 +214,7 @@ def settings_levels():
     request(first, path=server, method="PUT", expected=403)
     started = time.monotonic()
     original = read(server, first)
-    # PRD 0066 S-10: scheduling, the member's settings and the diagnosis use the change.
+    # PRD 0066 S-10: the member's effective settings, the diagnosis and the scheduling preferences show the change.
     check("08:00-16:00", "server")
     assert time.monotonic() - started <= 5
     print("PASS a server setting applies to new requests within five seconds")
