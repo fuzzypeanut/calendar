@@ -31,6 +31,10 @@ assert not errors
 assert manifest["publisher"] == "org.fuzzypeanut" and manifest["id"].startswith("org.fuzzypeanut.") \
     and "org.example" not in json.dumps(manifest), (manifest["publisher"], manifest["id"])  # PRD 0040 R-12
 print("PASS Calendar manifest validates against the platform manifest schema")
+import pathlib
+latest = max(path.name for path in pathlib.Path("/components/calendar/migrations").glob("*.sql"))[:4]
+assert [service["migration"]["targetRevision"] for service in manifest["services"]] == [latest], latest
+print("PASS the manifest declares the latest migration")
 assert manifest["dependencies"] == [{"id": "org.fuzzypeanut.contacts", "range": ">=1.0.0-dev.1 <2.0.0", "optional": False}], manifest["dependencies"]
 consumed = {c["id"]: c["optional"] for c in manifest["capabilities"]["consumed"]}
 assert consumed == {"org.fuzzypeanut.contacts.lookup": True, "org.fuzzypeanut.mail.scheduling": True}, consumed
