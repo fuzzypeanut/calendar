@@ -265,6 +265,7 @@ try {
   await page.getByRole('button', { name: 'Working hours', exact: true }).click()
   await page.getByText('Your administrator has locked working hours.', {exact:false}).waitFor()
   await page.getByText('Hours from your organization.').waitFor()
+  await page.getByText('Administrators with diagnostic access can view these settings.').waitFor()
   assert.ok(await page.getByLabel('Working day starts').isDisabled())
   assert.ok(await page.getByLabel('Working day ends').isDisabled())
   assert.equal(await page.getByRole('button', {name:'Use inherited hours'}).count(), 0)

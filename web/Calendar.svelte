@@ -841,6 +841,7 @@
     <label>Working day ends <input disabled={hoursLocked} required type="time" bind:value={preferenceEnd} /></label>
     {#if preferenceStart >= preferenceEnd}<p role="alert">Working hours must end after they start.</p>{/if}
     <label class="checkbox"><input type="checkbox" bind:checked={preferenceIndicator} /> Show current-time indicator</label>
+    <p>Administrators with diagnostic access can view these settings.</p>
     {#if preferenceError}<p role="alert">{preferenceError}</p>{/if}
     {#if !inheritedHours}
       <Button type="button" disabled={preferenceBusy} onclick={() => savePreferences(true)}>Use inherited hours</Button>
