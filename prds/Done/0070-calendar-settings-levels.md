@@ -59,7 +59,7 @@ Registry installation and hosted CI were verified on 2026-12-27.
 
 Older Calendar versions kept the hours in the browser. The preferences endpoint marks a member without a saved row as `unsaved`, so the browser still imports that earlier choice when managed hours already apply. Provisional, the more restrictive reading of K-2: while an administrator's lock is in force nothing is imported and the choice stays in the browser. If the member saves the indicator under the lock, a personal row exists from then on and the browser choice is no longer imported. `tests/service.py` and `tests/browser.mjs` cover the import with managed hours, and `tests/browser.mjs` the lock.
 
-One Calendar deployment serves the organization in its configuration. `tests/service.py` checks that every settings route refuses a delegation for another organization, including the administrator's.
+One Calendar deployment serves the organization in its configuration. `tests/service.py` checks that every settings route refuses a delegation for another organization, including the administrator's. Its `two_deployments` step runs a second deployment for another organization on the same database: the server's hours apply there at once, and organization and personal values stay apart (0066 S-4 and S-11).
 
 The text override uses two local 24-hour times in `HH:MM-HH:MM` form. With no selected value, settings v1 returns null and scheduling uses 09:00–17:00. A managed schedule applies to a new member before that member stores anything. Settings readers and writers share the same personal row as the original preferences API.
 
