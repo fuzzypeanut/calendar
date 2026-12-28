@@ -334,6 +334,17 @@ try {
   await page.getByRole('dialog', { name: 'Edit event' }).waitFor({ state: 'hidden' })
   assert.ok(await budget.evaluate(node => node === document.activeElement), 'the focus did not return to the event: '
     + await page.evaluate(() => document.activeElement?.outerHTML.slice(0, 200)))
+  // An event of half an hour is too low for both lines, but its time stays whole.
+  const [shown, needed] = await budget.evaluate(node => {
+    const slot = node.closest('.timed')
+    const height = slot.style.height
+    slot.style.height = '1.5rem'
+    const time = node.querySelector('span')
+    const heights = [time.clientHeight, time.scrollHeight]
+    slot.style.height = height
+    return heights
+  })
+  assert.ok(shown >= needed, 'the time of a short event is cut: ' + shown + ' of ' + needed + ' pixels')
   await budget.dragTo(last)
   await budget.click()
   assert.match(await page.getByLabel('Start', { exact: true }).inputValue(), /T11:00/)

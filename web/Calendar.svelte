@@ -1046,7 +1046,7 @@
   .calendar-list input { min-height:auto; }
   .color { width:.65rem; height:.65rem; flex:none; border-radius:50%; }
   .event:hover { background:var(--hover); }
-  .event span, .event strong { display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .event span, .event strong { display:block; flex:none; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .event span { font-size:.8em; }
   .agenda, .loading, .error { padding:.5rem 1rem; }
   .agenda h3 { border-bottom:1px solid var(--divider); padding-bottom:.3rem; }
