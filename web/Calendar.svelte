@@ -616,9 +616,9 @@
   <button class="event" class:tentative={event.details.status === 'tentative'}
     style:--event-color={calendarNames.get(event.details.calendarId ?? '')?.color ?? 'var(--accent)'} draggable={event.editable !== false} onclick={() => edit(event)}
     ondragstart={(pointer) => beginDrag(pointer, event)} ondragend={() => drag = undefined}
-    aria-label={event.details.title + ', ' + displayTime(event)}>
-    <span>{displayTime(event)}{event.details.availability === 'free' ? ' · Free' : ''}{event.details.status === 'tentative' ? ' · Tentative' : ''}</span>
+    aria-label={event.details.title + ', ' + displayTime(event) + (event.details.availability === 'free' ? ' · Free' : '') + (event.details.status === 'tentative' ? ' · Tentative' : '')}>
     <strong>{event.details.title}</strong>
+    <span>{displayTime(event)}{event.details.availability === 'free' ? ' · Free' : ''}{event.details.status === 'tentative' ? ' · Tentative' : ''}</span>
   </button>
 {/snippet}
 
@@ -748,7 +748,7 @@
           <div class="day-heading"><abbr title={timezoneLabel(timezone)}>{clock.resolvedOptions().timeZone === 'UTC' ? 'UTC' : 'Local'}</abbr><br />All day</div>
           {#each visibleDays as day (day)}
             <div class="day-heading" role="group" aria-label={day} ondragover={pointer => pointer.preventDefault()} ondrop={pointer => drop(pointer, day)}>
-              <button class:current={day === today} aria-label={'New all-day event on ' + day} onclick={() => create(day, undefined, undefined, true)}>{dayLabel.format(midnight(day))}</button>
+              <button class:current={day === today} aria-label={dayLabel.format(midnight(day)) + ': New all-day event on ' + day} onclick={() => create(day, undefined, undefined, true)}>{dayLabel.format(midnight(day))}</button>
               {#each (eventsByDay.get(day) ?? []).filter(event => event.details.when.kind === 'allDay') as event, index (eventKey(event, index))}{@render eventButton(event)}{/each}
             </div>
           {/each}
@@ -766,7 +766,7 @@
                   onclick={() => { if (!open) create(day, index * 30, index * 30 + 30) }}></button>
               {/each}
               {#if showTime && day === dateKey(now)}
-                <div class="current-time" aria-label="Current time" style:top={(now.getHours() * 60 + now.getMinutes()) / 14.4 + '%'}></div>
+                <div class="current-time" role="img" aria-label="Current time" style:top={(now.getHours() * 60 + now.getMinutes()) / 14.4 + '%'}></div>
               {/if}
               {#if selection?.day === day}
                 <div class="selection" style:top={(Math.min(selection.start, selection.end) / 14.4) + '%'}
@@ -1037,8 +1037,8 @@
   .slot:nth-child(odd) { border-bottom-style:dotted; }
   .selection { position:absolute; inset-inline:0; background:var(--selected); pointer-events:none; }
   .timed { position:absolute; padding-inline:.15rem; min-height:1rem; display:flex; overflow:hidden; }
-  .resize { padding:0 .25rem; background:var(--selected); border-radius:0; cursor:ns-resize; }
-  .event { text-align:left; margin:.1rem 0; width:100%; padding:.12rem .35rem; min-width:0; background:var(--selected); border-left:3px solid var(--event-color,var(--accent)); line-height:1.2; }
+  .resize { min-width:24px; padding:0 .25rem; background:var(--selected); border-radius:0; cursor:ns-resize; }
+  .event { display:flex; flex-direction:column-reverse; justify-content:flex-end; text-align:left; margin:.1rem 0; width:100%; padding:.12rem .35rem; min-width:0; background:var(--selected); border-left:3px solid var(--event-color,var(--accent)); line-height:1.2; }
   .event.tentative { border-left-style:dashed; }
   .calendar-list { display:grid; gap:.35rem; margin-top:1.1rem; }
   .calendar-entry { display:flex; align-items:center; justify-content:space-between; gap:.3rem; }
