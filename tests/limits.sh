@@ -48,7 +48,7 @@ SELECT c.organization_id,c.owner_id,gen_random_uuid(),c.id,
         'when',jsonb_build_object('kind','allDay','start','2026-12-09','end','2026-12-10')),
     daterange('2026-12-09','2026-12-10')
 FROM calendars c CROSS JOIN generate_series(1,100) n
-WHERE c.owner_id='00000000-0000-4000-8000-00000000cccc' AND (n<=50 OR c.name='Too heavy');
+WHERE c.owner_id='00000000-0000-4000-8000-00000000cccc' AND (n<=5 OR c.name='Too heavy');
 SQL
 fixture limits heavy-shares
 calendar_sql <<'SQL'

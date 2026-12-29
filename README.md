@@ -125,6 +125,13 @@ with `ANSWER_TOO_LARGE`. The page then asks for fewer days at a time and
 names a day it cannot show. A CalDAV report names each event that did not fit
 with the status `507`, so the device can ask for it again.
 
+The calendars that others share with a member have less room in the general
+view, usually 512 KiB together. One that does not fit is left out and named, and
+appears again in a shorter date range. Two limits remain: an event that is
+larger than 4 MiB with all its changed occurrences cannot be changed or deleted
+over CalDAV, only on the page, and an answer of 4 MiB must be received within 60
+seconds, which needs about 560 kbit/s.
+
 ## Limits on what is stored
 
 | | One calendar | One member |

@@ -90,11 +90,12 @@ def many_shares():
 
 
 def heavy_shares():
-    """One member shares eight calendars of about 830 KB and one of 1.6 MB. An answer holds 4 MiB."""
+    """One member shares eight calendars of about 85 KB and one of 1.6 MB. The calendars of others have 512 KiB in all,
+    unless the member's own events need the large answer of 4 MiB."""
     answer = request(actor=OTHER, query=NAMED)
     assert {"My own event", "Ordinary meeting", "Heavy event"} <= titles(answer["items"])
     names = {row["name"] for row in answer["omitted"]}
-    assert "Too heavy" in names and 4 <= len(names) <= 7 and all("eavy" in name for name in names), names
+    assert "Too heavy" in names and 3 <= len(names) <= 6 and all("eavy" in name for name in names), names
     assert len({row["details"].get("calendarId") for row in answer["items"] if row["details"]["title"] == "Heavy event"}
                ) == 9 - len(names)
     print("PASS shared calendars with long texts are left out and named, and the member's own events stay")

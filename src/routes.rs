@@ -241,7 +241,8 @@ async fn visible_range(
             project_shared(&mut events, who.sub, access);
         }
     } else {
-        // The member's own calendars come first, with limits that nobody else's events count towards.
+        // The member's own calendars come first, with limits that nobody else's events count towards. Only they can
+        // lead to the large attempt: otherwise one large calendar would send everybody it is shared with there.
         let own = read_range(&mut tx, who, who.sub, None, range, &OWN, &mut { OWN_WORK }, &mut room).await?;
         let received = sharing::received(&mut tx, who, groups).await?;
         more_omitted = received.more;
@@ -269,8 +270,6 @@ async fn visible_range(
                     project_shared(&mut events, who.sub, access);
                     kept.push(Shared { grant, events, bytes: share - room.left() });
                 }
-                // The large attempt has more room.
-                Err(fault) if fault.1 == TOO_LARGE.1 && limit < capacity::LARGE => return Err(fault),
                 Err(fault) if [RESULT_LIMIT.1, TOO_LARGE.1].contains(&fault.1) => omitted.push(grant.left_out()),
                 Err(fault) => return Err(fault),
             }
@@ -278,9 +277,6 @@ async fn visible_range(
                 omitted.push(kept.remove(largest(&kept, |shared| shared.events.len())).grant.left_out());
             }
             while kept.iter().map(|shared| shared.bytes).sum::<usize>() > bytes {
-                if limit < capacity::LARGE {
-                    return Err(TOO_LARGE);
-                }
                 omitted.push(kept.remove(largest(&kept, |shared| shared.bytes)).grant.left_out());
             }
         }
