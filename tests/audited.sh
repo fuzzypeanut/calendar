@@ -14,4 +14,5 @@ for _ in $(seq 1 30); do
     sleep 1
 done
 [[ "$created" -gt "$before" ]]
-echo 'PASS new calendars reach Audit'
+[[ "$(audit_count settings.server.update)" -ge 1 && "$(audit_count settings.organization.update)" -ge 1 ]]
+echo 'PASS new calendars and changed policies reach Audit'
