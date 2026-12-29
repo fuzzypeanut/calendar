@@ -136,15 +136,24 @@ done
 calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/calendar.ics' WHERE owner_id='$owner'"
 echo 'PASS a download from a slow server ends in time even when access ends while Authorization hangs'
 
-# Another replica's lock holds the refresh between the platform's "yes" and the claim, until long after access has ended.
-calendar_sql <<<"UPDATE calendar_subscriptions SET denied_at=now()-interval '1 hour',checked_at=now()-interval '1 hour',fence=NULL,next_refresh=now()+interval '2 seconds' WHERE owner_id='$owner'"
-calendar_sql >/dev/null <<<"BEGIN; SELECT FROM calendar_subscriptions WHERE owner_id='$owner' FOR UPDATE; SELECT pg_sleep(18); COMMIT;" &
-locker=$!
+# Another replica's lock holds the refresh between the platform's "yes" and the claim, until long after access has ended. The
+# session that makes the refresh due also takes the lock at once, and keeps it until it is told to end, however slow the
+# machine is.
+coproc lock { calendar_sql; }
+lock_done=$lock_PID
+cat >&"${lock[1]}" <<SQL
+SET idle_in_transaction_session_timeout=0;
+UPDATE calendar_subscriptions SET denied_at=now()-interval '1 hour',checked_at=now()-interval '1 hour',fence=NULL,next_refresh=now()+interval '2 seconds' WHERE owner_id='$owner';
+BEGIN;
+SELECT FROM calendar_subscriptions WHERE owner_id='$owner' FOR UPDATE;
+SQL
 for _ in $(seq 1 60); do [[ "$(calendar_sql <<<'SELECT count(*)>0 FROM pg_locks WHERE NOT granted')" != t ]] || break; sleep .2; done
 expect 'a refresh that waits for the lock' "$(calendar_sql <<<'SELECT count(*)>0 FROM pg_locks WHERE NOT granted')" t
 access_policy grant
 at=$(committed)
-wait "$locker"
+sleep 10
+printf 'COMMIT;\n\\q\n' >&"${lock[1]}"
+wait "$lock_done"
 sleep 6
 expect 'requests to the feed after a wait for a lock' "$(docker logs "$project-feed" 2>&1 | awk -v at="$at" '$1=="GET" && $2>at' | wc -l)" 0
 expect 'the owner after a wait for a lock' "$(row 'fence IS NULL AND denied_at IS NOT NULL AND last_error IS NULL')" t
