@@ -81,8 +81,46 @@ soon
 at=$(clock)
 for _ in $(seq 1 50); do [[ "$(row "refreshed_at > to_timestamp($at)")" != t ]] || break; sleep 1; done
 expect 'the slow download after access returned' "$(row "refreshed_at > to_timestamp($at)")" t
-calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/calendar.ics' WHERE owner_id='$owner'"
 echo 'PASS a download from a slow server is dropped when access ends, without a result'
+
+# The same while Authorization hangs: the download ends with the last "yes", not with the open question. A dropped download is
+# due again at once, so next_refresh says when it ended.
+for pause in .3 1.1 1.9; do
+    before=$(row refreshed_at)
+    for _ in $(seq 1 100); do due; [[ "$(row 'fence IS NOT NULL')" != t ]] || break; sleep .1; done
+    expect 'the slow download before the hang' "$(row 'fence IS NOT NULL')" t
+    sleep "$pause"
+    docker pause "$project-authorization" >/dev/null
+    at=$(clock)
+    access_policy grant
+    sleep 7
+    expect "a slow download while Authorization hangs ($pause)" "$(row "fence IS NULL AND last_error IS NULL AND extract(epoch FROM next_refresh) - $at BETWEEN 0 AND 4.7")" t
+    expect "the last refresh while Authorization hangs ($pause)" "$(row refreshed_at)" "$before"
+    echo "MEASURED hang after $pause s: the download ended $(row "round((extract(epoch FROM next_refresh) - $at)::numeric, 1)") s after Authorization's last possible answer"
+    access_policy current
+    docker unpause "$project-authorization" >/dev/null
+    for _ in $(seq 1 60); do [[ "$(row "refreshed_at > to_timestamp($at)")" != t ]] || break; sleep 1; done
+    expect "the slow download after the hang ($pause)" "$(row "refreshed_at > to_timestamp($at)")" t
+done
+calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/calendar.ics' WHERE owner_id='$owner'"
+echo 'PASS a download from a slow server ends in time even when access ends while Authorization hangs'
+
+# Another replica's lock holds the refresh between the platform's "yes" and the claim, until long after access has ended.
+calendar_sql <<<"UPDATE calendar_subscriptions SET denied_at=now()-interval '1 hour',checked_at=now()-interval '1 hour',fence=NULL,next_refresh=now()+interval '2 seconds' WHERE owner_id='$owner'"
+calendar_sql >/dev/null <<<"BEGIN; SELECT FROM calendar_subscriptions WHERE owner_id='$owner' FOR UPDATE; SELECT pg_sleep(18); COMMIT;" &
+locker=$!
+for _ in $(seq 1 60); do [[ "$(calendar_sql <<<'SELECT count(*)>0 FROM pg_locks WHERE NOT granted')" != t ]] || break; sleep .2; done
+expect 'a refresh that waits for the lock' "$(calendar_sql <<<'SELECT count(*)>0 FROM pg_locks WHERE NOT granted')" t
+access_policy grant
+at=$(committed)
+wait "$locker"
+sleep 6
+expect 'requests to the feed after a wait for a lock' "$(docker logs "$project-feed" 2>&1 | awk -v at="$at" '$1=="GET" && $2>at' | wc -l)" 0
+expect 'the owner after a wait for a lock' "$(row 'fence IS NULL AND denied_at IS NOT NULL AND last_error IS NULL')" t
+access_policy current
+soon
+refreshed_after "$(clock)" 60 || { echo 'FAIL no refresh after the wait for a lock'; exit 1; }
+echo 'PASS a refresh that waited for a lock until its owner had lost access does not contact the server'
 
 for service in identity authorization; do
     docker pause "$project-$service" >/dev/null

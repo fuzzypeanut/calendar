@@ -7,6 +7,7 @@ import time
 
 class Feed(BaseHTTPRequestHandler):
     def do_GET(self):
+        print("GET", time.time(), flush=True)
         if self.path in ("/calendar.ics", "/slow.ics"):
             content = Path("/fixture/subscription.ics").read_bytes()
             self.send_response(200)

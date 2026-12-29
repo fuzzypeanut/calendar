@@ -387,13 +387,6 @@ async fn answers(app: &App, owners: &[Uuid]) -> (Vec<Uuid>, Vec<Uuid>) {
     (with(Access::Allowed), with(Access::Denied))
 }
 
-/// Returns when the owner may no longer use Calendar, or when that can't be known any more.
-async fn lost(app: &App, owner: Uuid) {
-    while !permitted(app, &[owner]).await.is_empty() {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
 /// Give a refresh back without a result. It is due at once, but starts only when the owner may use Calendar.
 async fn release(app: &App, task: &Task) -> Result<(), sqlx::Error> {
     sqlx::query(
@@ -458,7 +451,8 @@ async fn refresh_one(app: &App) -> Result<(), sqlx::Error> {
     let owners = permitted(app, &owners).await;
     // Access that has returned. A denial from the last seconds may be newer than this answer and stays.
     sqlx::query(
-        "UPDATE calendar_subscriptions SET denied_at=NULL WHERE organization_id=$1 AND owner_id=ANY($2) AND checked_at<now()-interval '5 seconds'",
+        "UPDATE calendar_subscriptions SET denied_at=NULL WHERE organization_id=$1 AND owner_id=ANY($2)
+         AND denied_at IS NOT NULL AND checked_at<now()-interval '5 seconds'",
     ).bind(&app.organization).bind(&owners).execute(&app.db).await?;
     let claimed: Option<Task> = sqlx::query_as(
         "WITH due AS (
@@ -471,9 +465,14 @@ async fn refresh_one(app: &App) -> Result<(), sqlx::Error> {
          RETURNING s.owner_id,s.calendar_id,s.source,s.fence",
     ).bind(&app.organization).bind(Uuid::new_v4()).bind(&owners).fetch_optional(&app.db).await?;
     let Some(task) = claimed else { return Ok(()) };
+    // The database may have kept the claim waiting for longer than the answer holds.
+    if permitted(app, &[task.owner_id]).await.is_empty() {
+        return release(app, &task).await;
+    }
+    let owner = task.owner_id.to_string();
     let downloaded = tokio::select! {
         downloaded = app.subscriptions.download(&task.source) => downloaded,
-        _ = lost(app, task.owner_id) => return release(app, &task).await,
+        _ = app.access.lost(&app.authorization, &app.organization, &owner) => return release(app, &task).await,
     };
     let mut tx = app.db.begin().await?;
     let current: Option<Uuid> = sqlx::query_scalar(
