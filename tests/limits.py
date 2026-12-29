@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
 import sys
+from urllib.error import URLError
 from uuid import uuid4
 
 from service import ACTOR, DETAILS, ORG, OTHER, RANGE, ROOT, dav, request, vevent, write
@@ -222,12 +223,24 @@ def many_groups():
     print("PASS shares with many groups, and one that may not be asked about, hide nothing else")
 
 
+def give_up():
+    """More requests than Calendar has database connections. Each of them ends its connection after 5 seconds."""
+    def ask(_):
+        try:
+            request(path="resources", actor=OTHER, expected=(200, 503))
+        except (TimeoutError, URLError):
+            pass
+
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(ask, range(16)))
+
+
 def audited():
     entry = dict(id=str(uuid4()), name="Audited calendar", color="#23716c")
     request(entry, path="calendars", key=entry["id"])
 
 
 if __name__ == "__main__":
-    {"many-groups": many_groups, "audited": audited, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
+    {"many-groups": many_groups, "audited": audited, "give-up": give_up, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
      "invitations": invitations, "stored-prepare": stored_prepare, "stored-calendar": stored_calendar,
      "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-cancelled": stored_cancelled, "stored-bookings": stored_bookings}[sys.argv[1]]()
