@@ -275,7 +275,8 @@ async fn main() -> Result<()> {
         config.organization.clone(),
         &fs::read(&ca_path)?,
     )?;
-    tokio::spawn(audit.run(db.clone()));
+    let (audit, changes) = (Arc::new(audit), db.clone());
+    tokio::spawn(guard::restarted("audit delivery", move || audit.clone().run(changes.clone())));
     let state = Arc::new(App {
         db,
         organization: config.organization,
@@ -286,7 +287,8 @@ async fn main() -> Result<()> {
         subscriptions: subscriptions::Policy::load()?,
         capacity: capacity::Capacity::new(),
     });
-    tokio::spawn(subscriptions::run(state.clone()));
+    let worker = state.clone();
+    tokio::spawn(guard::restarted("subscription worker", move || subscriptions::run(worker.clone())));
     let app = Router::new()
         .route(PATH, get(routes::list).post(routes::change))
         .route("/api/v1/plugins/org.fuzzypeanut.calendar/resources", get(booking::discover))

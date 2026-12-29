@@ -7,7 +7,7 @@ use ring::signature::Ed25519KeyPair;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -53,7 +53,7 @@ impl Delivery {
         })
     }
 
-    pub(crate) async fn run(self, db: PgPool) {
+    pub(crate) async fn run(self: Arc<Self>, db: PgPool) {
         loop {
             match self.deliver_batch(&db).await {
                 Ok(16) => continue,

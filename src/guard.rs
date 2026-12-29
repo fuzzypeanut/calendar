@@ -1,5 +1,5 @@
-//! A panic is a fault of ours. It ends one request, and nothing beside it.
-use std::panic::AssertUnwindSafe;
+//! A panic is a fault of ours. It ends one request or one round of a background task, and nothing beside it.
+use std::{panic::AssertUnwindSafe, time::Duration};
 
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::{IntoResponse, Response}};
 use futures_util::FutureExt;
@@ -25,6 +25,14 @@ pub(crate) async fn answer(request: Request, next: Next) -> Response {
     AssertUnwindSafe(next.run(request)).catch_unwind().await.unwrap_or_else(|_| FAILED.into_response())
 }
 
+/// Run a background task, and start it again after a panic.
+pub(crate) async fn restarted<F: Future<Output = ()>>(name: &str, mut task: impl FnMut() -> F) {
+    while AssertUnwindSafe(task()).catch_unwind().await.is_err() {
+        eprintln!("Calendar {name} starts again after an internal fault");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,5 +49,16 @@ mod tests {
         let broken = app.clone().oneshot(get("/broken")).await.unwrap();
         assert_eq!(broken.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(app.oneshot(get("/")).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_background_task_starts_again_after_a_panic() {
+        let runs = std::cell::Cell::new(0);
+        restarted("fixture", || {
+            runs.set(runs.get() + 1);
+            let run = runs.get();
+            async move { assert!(run > 2, "fixture") }
+        }).await;
+        assert_eq!(runs.get(), 3);
     }
 }
