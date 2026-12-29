@@ -77,6 +77,7 @@
   let reminderMessages = $state<{key: string; title: string}[]>([])
   let acknowledged = new Set<string>()
   let reminderEntries = $state<Event[]>([])
+  let reminderGaps = $state<string[]>([])
   let calendarOptions = $state(false)
   let pendingInvitations = $state<number>()
   let moreInvitations = $state(false)
@@ -185,8 +186,10 @@
     const dayBefore = addDays(day, -1)
     const end = addDays(day, 8)
     const refresh = new AbortController()
-    readEvents<Event>(context.request, dayBefore, end, '', refresh.signal).then(({events}) => {
-      if (!refresh.signal.aborted) reminderEntries = events.filter(event => event.details.reminders?.length)
+    readEvents<Event>(context.request, dayBefore, end, '', refresh.signal).then(({events, missing}) => {
+      if (refresh.signal.aborted) return
+      reminderEntries = events.filter(event => event.details.reminders?.length)
+      reminderGaps = missing
     }).catch(() => { if (!refresh.signal.aborted) reminderEntries = [] })
     return () => refresh.abort()
   })
@@ -779,6 +782,9 @@
     {#if error}<div role="alert" class="fp-status error" data-kind="error">{error} <Button onclick={() => revision++}>Reload</Button></div>{/if}
     {#if missingDays.length}<p role="alert" class="fp-status" data-kind="error">
       Events that are too large to show together are missing on {missingDays.join(', ')}. Search for an event to see it.
+    </p>{/if}
+    {#if reminderGaps.length}<p role="status" class="fp-status">
+      Reminders do not appear for {reminderGaps.join(', ')}: those days have too many events to read together.
     </p>{/if}
     <OmittedCalendars {omitted} />
     {#if reservationError}<div role="alert" class="fp-status" data-kind="error">

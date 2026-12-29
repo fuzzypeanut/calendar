@@ -152,7 +152,13 @@ const server = createServer(async (request, response) => {
             const first = query.get('startDate'), last = query.get('endDate')
             const length = (Date.parse(last) - Date.parse(first)) / 86400000
             if (length > 3 || (first <= window.crowdedDay && last > window.crowdedDay)) throw Error('ANSWER_TOO_LARGE')
-            return {omitted:[], moreOmitted:false, items: [...entries.values()].filter(event => {
+            // An all-day series of which only the busy times are shared: every occurrence has the same id and no start.
+            const busy = Array.from({length:15}, (_, index) => {
+              const day = offset => new Date(Date.parse(window.crowdedDay) + (index - 7 + offset) * 86400000).toISOString().slice(0, 10)
+              return {id:'limited-series', revision:1, start:null, end:null, editable:false,
+                details:{title:'Limited holiday', description:'', location:'', when:{kind:'allDay', start:day(0), end:day(1)}}}
+            })
+            return {omitted:[], moreOmitted:false, items: [...entries.values(), ...busy].filter(event => {
               const day = event.details.when.start.slice(0, 10)
               return day >= first && day < last
             })}
@@ -531,6 +537,9 @@ try {
   await missing.waitFor()
   // Only the crowded day is named. The other days were read in parts.
   assert.deepEqual((await missing.textContent()).match(/\d{4}-\d{2}-\d{2}/g), [crowdedDay])
+  // Every other day of the week shows its occurrence, although the week was read in several parts.
+  assert.equal(await crowded.getByRole('button', {name:/Limited holiday/}).count(), 6)
+  await crowded.getByText(/Reminders do not appear for/).waitFor()
   const downloads = []
   crowded.on('download', download => downloads.push(download.suggestedFilename()))
   await crowded.getByLabel('Calendar settings',{exact:true}).press('Enter')
