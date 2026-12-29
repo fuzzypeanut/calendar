@@ -582,6 +582,61 @@ try {
   assert.equal(await inbox.getByRole('button', {name:'Show more invitations'}).count(), 0)
   await shared.close()
   console.log('Calendar Chromium fixture passed a named crowded calendar, removing and restoring it, and further invitations.')
+  // What other people write is shown as text. Nothing in it becomes part of the page.
+  const markup = '<img src="x" onerror="window.injected=1"><script>window.injected=1</script>'
+  const control = await browser.newPage()
+  await control.setContent(markup)
+  await control.waitForFunction(() => window.injected === 1)
+  await control.close()
+  const onlyText = async (tab, place) => assert.deepEqual(await tab.evaluate(() => [window.injected ?? null,
+    document.querySelectorAll('img[src="x"]').length, [...document.scripts].filter(script => script.text === 'window.injected=1').length]),
+    [null, 0, 0], place + ' made elements of the text')
+  const strange = await browser.newPage({ timezoneId: 'UTC', viewport: { width: 1280, height: 900 } })
+  strange.setDefaultTimeout(8000)
+  strange.on('pageerror', error => failures.push(error.message))
+  await strange.goto('http://127.0.0.1:' + server.address().port)
+  await strange.evaluate(text => {
+    window.omittedCalendars = [{calendarId:'6d7f4fe5-1c0f-4b4e-9b5c-0f3f0a2c9d11', name:text, reason:'events'}]
+    window.invitations = [{eventId:'event-1', eventRevision:1, title:text, date:'2026-12-08', role:'required', response:'awaitingResponse'}]
+  }, markup)
+  await strange.getByRole('button', {name:'New calendar', exact:true}).click()
+  await strange.getByLabel('Calendar name').fill(markup)
+  await strange.getByRole('button', {name:'Save', exact:true}).click()
+  await strange.getByRole('checkbox', {name:markup}).waitFor()
+  await onlyText(strange, 'the list of calendars')
+  await strange.getByRole('button', {name:'New event', exact:true}).click()
+  await strange.getByLabel('Title').fill(markup)
+  await strange.getByRole('button', {name:'More options'}).click()
+  await strange.getByLabel('Location').fill(markup)
+  await strange.getByLabel('Description').fill(markup)
+  await strange.getByRole('button', {name:'Save', exact:true}).click()
+  const strangeEvent = strange.getByRole('button').filter({hasText:markup}).first()
+  for (const view of ['day', 'month', 'agenda', 'week']) {
+    await strange.getByLabel('View', {exact:true}).selectOption(view)
+    await strangeEvent.waitFor()
+    await strange.getByRole('status').filter({hasText:markup}).waitFor()
+    await onlyText(strange, 'the view ' + view)
+  }
+  await strangeEvent.press('Enter')
+  assert.equal(await strange.getByLabel('Description').inputValue(), markup)
+  await onlyText(strange, 'the event')
+  await strange.getByRole('button', {name:'Cancel', exact:true}).click()
+  await strange.getByRole('button', {name:/Invitations/}).click()
+  const strangeInbox = strange.getByRole('dialog', {name:'Invitations'})
+  await strangeInbox.getByRole('heading', {name:markup, exact:true}).waitFor()
+  await onlyText(strange, 'the invitations')
+  await strange.keyboard.press('Escape')
+  await strangeInbox.waitFor({state:'hidden'})
+  await strange.getByLabel('Calendar settings', {exact:true}).press('Enter')
+  await strange.getByRole('button', {name:'Import calendar', exact:true}).click()
+  const strangeImport = strange.getByRole('dialog', {name:'Import calendar'})
+  await strangeImport.getByLabel('ICS file').setInputFiles({name:'strange.ics', mimeType:'text/calendar',
+    buffer:Buffer.from(receivedIcs.replace('VERSION:2.0', 'VERSION:2.0\r\nX-WR-CALNAME:' + markup))})
+  await strangeImport.getByRole('button', {name:'Preview import'}).click()
+  await strangeImport.locator('bdi').filter({hasText:markup}).waitFor()
+  await onlyText(strange, 'the preview of an import')
+  await strange.close()
+  console.log('Calendar Chromium fixture passed markup in calendar names, events, invitations and an imported file: it stays text.')
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
 } finally {
