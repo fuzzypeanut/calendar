@@ -5,6 +5,11 @@ audit_count() { # audit_count ACTION
 SELECT count(*) FROM audit_record WHERE organization='calendar-test' AND payload->>'action'=:'action';
 SQL
 }
+# A delivered record comes back with other contents, which Audit refuses. It is the oldest one.
+calendar_sql <<'SQL'
+UPDATE calendar_event_changes SET audit_delivered_at=NULL,changed_at='2000-01-01' WHERE audit_id=(
+    SELECT audit_id FROM calendar_event_changes WHERE audit_delivered_at IS NOT NULL LIMIT 1);
+SQL
 before=$(audit_count calendar.create)
 fixture limits audited
 created=0
@@ -15,4 +20,9 @@ for _ in $(seq 1 30); do
 done
 [[ "$created" -gt "$before" ]]
 [[ "$(audit_count settings.server.update)" -ge 1 && "$(audit_count settings.organization.update)" -ge 1 ]]
-echo 'PASS new calendars and changed policies reach Audit'
+calendar_sql <<'SQL'
+DO $$ BEGIN
+    ASSERT (SELECT count(*) FROM calendar_event_changes WHERE audit_refused_at IS NOT NULL AND audit_delivered_at IS NULL) = 1;
+END $$;
+SQL
+echo 'PASS new calendars and changed policies reach Audit, and a refused record delays no other'
