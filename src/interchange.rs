@@ -93,13 +93,14 @@ impl Exceptions<'_> {
                 return Ok(Some(row));
             }
             let Some(batch) = self.keys.next() else { return Ok(None) };
-            let (ids, dates): (Vec<Uuid>, Vec<NaiveDate>) = batch.iter().copied().unzip();
+            let ids: std::collections::BTreeSet<Uuid> = batch.iter().map(|key| key.0).collect();
+            let ids: Vec<Uuid> = ids.into_iter().collect();
             self.read = sqlx::query_as::<_, Exception>(
-                "SELECT o.event_id, o.occurrence_date, o.details
-                 FROM unnest($3::uuid[],$4::date[]) AS k(id,day) JOIN calendar_event_overrides o
-                 ON o.organization_id=$1 AND o.owner_id=$2 AND (o.event_id,o.occurrence_date)=(k.id,k.day)
-                 ORDER BY o.event_id, o.occurrence_date",
-            ).bind(&who.organization_id).bind(self.owner).bind(ids).bind(dates).fetch_all(&mut *db).await?.into_iter();
+                "SELECT event_id, occurrence_date, details FROM calendar_event_overrides
+                 WHERE organization_id=$1 AND owner_id=$2 AND event_id=ANY($3)
+                 AND (event_id,occurrence_date) BETWEEN ($4,$5) AND ($6,$7) ORDER BY event_id, occurrence_date",
+            ).bind(&who.organization_id).bind(self.owner).bind(ids).bind(batch[0].0).bind(batch[0].1)
+             .bind(batch[batch.len() - 1].0).bind(batch[batch.len() - 1].1).fetch_all(&mut *db).await?.into_iter();
         }
     }
 }
@@ -200,10 +201,7 @@ fn truncate_series(
     };
     let mut occurrence = None;
     rule.visit(start, last, work, |candidate, ordinal| {
-        let valid = details
-            .on_date(candidate)
-            .and_then(|instance| instance.time_bounds())
-            .is_ok();
+        let valid = details.bounds_on(candidate).is_ok();
         if valid {
             occurrence = Some((candidate, ordinal));
         }
@@ -566,14 +564,18 @@ fn keep_zone(zones: &mut BTreeMap<String, String>, series: &Series, details: &De
 }
 
 fn fits(event: &Details, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
-    event.time_bounds().is_ok_and(|bounds| match bounds {
+    event.time_bounds().is_ok_and(|bounds| within(&bounds, start, end))
+}
+
+fn within(bounds: &Bounds, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    match *bounds {
         Bounds::Timed(left, right) => left < end && right > start,
         Bounds::AllDay(left, right) => {
             (left < end.date_naive()
                 || (left == end.date_naive() && end.time() != chrono::NaiveTime::MIN))
                 && right > start.date_naive()
         }
-    })
+    }
 }
 
 fn overlaps(
@@ -589,10 +591,8 @@ fn overlaps(
     let through = end.date_naive().succ_opt().ok_or(INVALID)?;
     let mut found = false;
     rule.visit(details.date(), through, work, |date, _| {
-        if let Ok(event) = details.on_date(date)
-            && event.time_bounds().is_ok()
-        {
-            found |= !replaced.contains(&date) && fits(&event, start, end);
+        if let Ok(bounds) = details.bounds_on(date) {
+            found |= !replaced.contains(&date) && within(&bounds, start, end);
             true
         } else {
             false

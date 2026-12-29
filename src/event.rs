@@ -207,8 +207,19 @@ impl Details {
 
     pub(crate) fn on_date(&self, date: NaiveDate) -> Result<Self, InvalidEvent> {
         let mut occurrence = self.clone();
+        occurrence.when = self.schedule_on(date)?;
+        Ok(occurrence)
+    }
+
+    /// The times of one occurrence, without a copy of the texts. A series can have thousands of occurrences.
+    pub(crate) fn bounds_on(&self, date: NaiveDate) -> Result<Bounds, InvalidEvent> {
+        self.schedule_on(date)?.bounds()
+    }
+
+    fn schedule_on(&self, date: NaiveDate) -> Result<Schedule, InvalidEvent> {
+        let mut when = self.when.clone();
         let shift = date - self.date();
-        match &mut occurrence.when {
+        match &mut when {
             Schedule::Timed { start, end, .. } => {
                 *start = start.checked_add_signed(shift).ok_or(InvalidEvent::Range)?;
                 *end = end.checked_add_signed(shift).ok_or(InvalidEvent::Range)?;
@@ -218,7 +229,7 @@ impl Details {
                 *end = end.checked_add_signed(shift).ok_or(InvalidEvent::Range)?;
             }
         }
-        Ok(occurrence)
+        Ok(when)
     }
 
     pub(crate) fn bounds(&self) -> Result<Bounds, InvalidEvent> {
@@ -237,7 +248,13 @@ impl Details {
     }
 
     pub(crate) fn time_bounds(&self) -> Result<Bounds, InvalidEvent> {
-        match &self.when {
+        self.when.bounds()
+    }
+}
+
+impl Schedule {
+    fn bounds(&self) -> Result<Bounds, InvalidEvent> {
+        match self {
             Schedule::Timed {
                 start,
                 end,
@@ -369,7 +386,7 @@ impl Details {
                 // Move only the wire cutoff back to the last usable day.
                 let mut day = date;
                 let end = loop {
-                    match self.on_date(day).and_then(|event| event.time_bounds()) {
+                    match self.bounds_on(day) {
                         Ok(Bounds::AllDay(day, _)) => break day.format("%Y%m%d").to_string(),
                         Ok(Bounds::Timed(start, _)) => break start.format("%Y%m%dT%H%M%SZ").to_string(),
                         Err(InvalidEvent::NonexistentLocalTime) if day > self.date() => {
@@ -409,7 +426,7 @@ impl Details {
         let Some(rule) = &self.repeat else { return false };
         let mut valid = false;
         if rule.visit(self.date(),day,work,|date,_| {
-            if date != day { return self.on_date(date).and_then(|event|event.time_bounds()).is_ok(); }
+            if date != day { return self.bounds_on(date).is_ok(); }
             valid = self.on_date(date).is_ok_and(|event| match event.when {
                 Schedule::AllDay { start, .. } => zone.is_none() && start.format("%Y%m%d").to_string() == value,
                 Schedule::Timed { start, timezone, .. } => {

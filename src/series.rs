@@ -37,7 +37,6 @@ struct Series {
 #[derive(sqlx::FromRow)]
 struct Override {
     id: Uuid,
-    revision: i64,
     occurrence: NaiveDate,
     details: Json<Details>,
     start: Option<DateTime<Utc>>,
@@ -66,17 +65,21 @@ pub(crate) async fn append_occurrences(
         .checked_sub_days(Days::new(368))
         .ok_or(INVALID)?;
     // First the keys, which are small and enough for the limit. Changed occurrences outside the range only take the
-    // place of a computed one, so their texts are never read.
-    let keys: Vec<(Uuid, NaiveDate, bool)> = sqlx::query_as(
-        "SELECT e.id,o.occurrence_date,
+    // place of a computed one, so their texts are never read. The events of the calendar are found first and not joined:
+    // with old statistics, PostgreSQL compared each changed occurrence of the owner with each event.
+    let of_calendar = if calendar.is_some() {
+        "o.event_id=ANY(ARRAY(SELECT id FROM calendar_events WHERE organization_id=$1 AND owner_id=$2 AND calendar_id=$9::uuid))"
+    } else {
+        "$9::uuid IS NULL"
+    };
+    let keys: Vec<(Uuid, NaiveDate, bool)> = sqlx::query_as(&format!(
+        "SELECT o.event_id,o.occurrence_date,
                 coalesce(o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'),false)
-         FROM calendar_event_overrides o JOIN calendar_events e
-         ON (e.organization_id,e.owner_id,e.id) = (o.organization_id,o.owner_id,o.event_id)
-         WHERE o.organization_id=$1 AND o.owner_id=$2 AND ($9::uuid IS NULL OR e.calendar_id=$9)
+         FROM calendar_event_overrides o WHERE o.organization_id=$1 AND o.owner_id=$2 AND {of_calendar}
          AND ((o.occurrence_date BETWEEN $7 AND $8) OR
               o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'))
          LIMIT $10",
-    ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
+    )).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
      .bind(range.start_date).bind(range.end_date).bind(earliest).bind(through).bind(calendar)
      .bind(limits.exceptions as i64 + 1).fetch_all(&mut *db).await?;
     if keys.len() > limits.exceptions {
@@ -86,23 +89,26 @@ pub(crate) async fn append_occurrences(
     let mut shown: Vec<_> = keys.into_iter().filter(|key| key.2).map(|(id, date, _)| (id, date)).collect();
     shown.sort_unstable();
     for batch in shown.chunks(TEXTS) {
-        let (ids, dates): (Vec<Uuid>, Vec<NaiveDate>) = batch.iter().copied().unzip();
-        let masters: HashMap<Uuid, Json<Details>> = sqlx::query_as(
-            "SELECT id,details FROM calendar_events WHERE organization_id=$1 AND owner_id=$2 AND id=ANY($3)",
-        ).bind(&who.organization_id).bind(owner).bind(&ids).fetch_all(&mut *db).await?.into_iter().collect();
+        let ids: HashSet<Uuid> = batch.iter().map(|key| key.0).collect();
+        let ids: Vec<Uuid> = ids.into_iter().collect();
+        let masters: Vec<(Uuid, i64, Json<Details>)> = sqlx::query_as(
+            "SELECT id,revision,details FROM calendar_events WHERE organization_id=$1 AND owner_id=$2 AND id=ANY($3)",
+        ).bind(&who.organization_id).bind(owner).bind(&ids).fetch_all(&mut *db).await?;
+        let masters: HashMap<_, _> = masters.into_iter().map(|(id, revision, details)| (id, (revision, details))).collect();
         let rows: Vec<Override> = sqlx::query_as(
-            "SELECT e.id,e.revision,o.occurrence_date AS occurrence,o.details,lower(o.timed) AS start,upper(o.timed) AS end
-             FROM unnest($3::uuid[],$4::date[]) AS k(id,day)
-             JOIN calendar_event_overrides o ON o.organization_id=$1 AND o.owner_id=$2 AND (o.event_id,o.occurrence_date)=(k.id,k.day)
-             JOIN calendar_events e ON (e.organization_id,e.owner_id,e.id) = (o.organization_id,o.owner_id,o.event_id)
-             WHERE o.details IS NOT NULL",
-        ).bind(&who.organization_id).bind(owner).bind(&ids).bind(&dates).fetch_all(&mut *db).await?;
+            "SELECT event_id AS id,occurrence_date AS occurrence,details,lower(timed) AS start,upper(timed) AS end
+             FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=ANY($3)
+             AND (event_id,occurrence_date) BETWEEN ($4,$5) AND ($6,$7) AND details IS NOT NULL
+             AND (timed && tstzrange($8,$9,'[)') OR all_day && daterange($10,$11,'[)'))",
+        ).bind(&who.organization_id).bind(owner).bind(&ids).bind(batch[0].0).bind(batch[0].1)
+         .bind(batch[batch.len() - 1].0).bind(batch[batch.len() - 1].1).bind(range.start).bind(range.end)
+         .bind(range.start_date).bind(range.end_date).fetch_all(&mut *db).await?;
         for row in rows {
-            let master = masters.get(&row.id).ok_or(UNAVAILABLE)?;
+            let (revision, master) = masters.get(&row.id).ok_or(UNAVAILABLE)?;
             room.take(row.details.weight() + master.weight())?;
             output.push(Event {
                 id: row.id,
-                revision: row.revision,
+                revision: *revision,
                 details: row.details,
                 start: row.start,
                 end: row.end,
@@ -148,10 +154,7 @@ pub(crate) async fn append_occurrences(
         let mut full = false;
         repeat
             .visit(series.details.date(), through, work, |date, _| {
-                let Ok(occurrence) = series.details.on_date(date) else {
-                    return false;
-                };
-                let Ok(bounds) = occurrence.time_bounds() else {
+                let Ok(bounds) = series.details.bounds_on(date) else {
                     return false;
                 };
                 if full || date < earliest || replaced.contains(&(series.id, date)) || output.len() > limits.events {
@@ -172,6 +175,9 @@ pub(crate) async fn append_occurrences(
                     full = true;
                     return true;
                 }
+                let Ok(occurrence) = series.details.on_date(date) else {
+                    return false;
+                };
                 output.push(Event {
                     id: series.id,
                     revision: series.revision,
@@ -268,11 +274,7 @@ pub(crate) async fn change_occurrence(
             date,
             &mut 100_000,
             |candidate, count| {
-                let valid = series
-                    .details
-                    .on_date(candidate)
-                    .and_then(|instance| instance.time_bounds())
-                    .is_ok();
+                let valid = series.details.bounds_on(candidate).is_ok();
                 if candidate == date && valid {
                     ordinal = Some(count);
                 }
