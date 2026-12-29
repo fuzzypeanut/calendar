@@ -50,7 +50,7 @@
     "storage": {"database": true},
     "audit": true,
     "egressProfiles": ["calendar-subscriptions"],
-    "migration": {"targetRevision": "0013", "mode": "expand"}
+    "migration": {"targetRevision": "0016", "mode": "expand"}
   }],
   "frontend": {
     "entrypoint": "/main.js",
