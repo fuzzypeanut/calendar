@@ -105,6 +105,9 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     step "Storage: migrations, scoped range overlap and exclusive all-day ends in PostgreSQL"
     bash tests/run-storage.sh
 
+    step "Purge of one organization's retained data"
+    bash tests/purge.sh
+
     step "Signed manifest against the platform's schema and the Contacts lookup contract"
     FP_TEST_DIST="$work/dist" bash tests/manifest.sh
 
