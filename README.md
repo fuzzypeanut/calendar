@@ -133,6 +133,21 @@ with the status `507`, so the device can ask for it again.
 | Changed or cancelled occurrences | 20,000 | 40,000 |
 | Upcoming reservations | | 500 |
 
+These limits are fixed and apply to every organization. They bound what one
+member can add to the database. At 10 new events on each of 250 working days, a
+calendar is full after four years.
+
+| A member | sees |
+| --- | --- |
+| adds an event at the limit | "There is no room for more events. A calendar holds 10,000 and a member 20,000. Delete events that are no longer needed." |
+| changes one occurrence of a series at the limit | "There is no room for more changed occurrences. A calendar holds 20,000 and a member 40,000. Delete series that are no longer needed." |
+| makes a 501st upcoming reservation | "You have 500 upcoming reservations. Cancel one that you no longer need." |
+| imports a file that does not fit | the first or second message, and nothing of the file is stored |
+| adds an event with a phone or another CalDAV device | the device's own message; Calendar answers with the status `507` |
+
+An editor who adds events to somebody else's full calendar sees the same
+messages; the owner makes room by deleting events.
+
 Events count for the owner of the calendar, whoever adds them. A write that
 goes beyond a limit is refused as a whole with `EVENT_LIMIT`,
 `EXCEPTION_LIMIT` or `BOOKING_LIMIT` (over CalDAV with the status `507`). An
@@ -143,6 +158,12 @@ has at most 100 calendars, and one feed is limited to 240 KiB.
 
 One list or CalDAV answer still holds at most 2,000 events and 4,000 changed
 occurrences. A larger calendar is read by date range, and exported in parts.
+
+Two kinds of small rows have no limit yet: the journal of changes, about 640
+bytes for each change, and reservations with their cancellations, about 360
+bytes each. A member who makes 10 changes on each of 250 working days and 100
+reservations adds about 1.6 MB in a year. See [the item for after
+1.0](prds/README.md#noted-for-after-10).
 
 ## Subscription inputs
 
