@@ -193,7 +193,7 @@ SQL
             [[ "$replies" == 3 ]]
             echo 'PASS three actor-attributed RSVP Audit records without attendee addresses'
         fi
-        if [[ "${CALENDAR_LIMIT_TEST:-0}" == 1 ]]; then source tests/limits.sh; fi
+        if [[ "${CALENDAR_LIMIT_TEST:-0}" == 1 ]]; then source tests/limits.sh; source tests/audited.sh; fi
         if [[ "${CALENDAR_MAIL_TEST:-0}" == 1 ]]; then fixture mail-scheduling; fi
         if [[ "${CALENDAR_MEASURE:-0}" == 1 ]]; then
             compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_m PGPASSWORD="$(cat /fixture/second-migration)"

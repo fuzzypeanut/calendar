@@ -202,7 +202,12 @@ def stored_bookings():
     print("PASS a member has at most 500 upcoming reservations")
 
 
+def audited():
+    entry = dict(id=str(uuid4()), name="Audited calendar", color="#23716c")
+    request(entry, path="calendars", key=entry["id"])
+
+
 if __name__ == "__main__":
-    {"shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
+    {"audited": audited, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
      "invitations": invitations, "stored-prepare": stored_prepare, "stored-calendar": stored_calendar,
      "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-bookings": stored_bookings}[sys.argv[1]]()

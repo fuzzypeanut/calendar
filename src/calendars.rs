@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{App, Fault, INVALID, actor};
@@ -137,6 +138,15 @@ pub(crate) async fn create(
         "REQUEST_CONFLICT",
         "This calendar identifier was already used.",
     ))?;
+    let claimed = sqlx::query(
+        "INSERT INTO calendar_event_changes
+             (organization_id,owner_id,request_id,request_digest,event_id,revision,operation,resource_kind)
+         VALUES ($1,$2,$3,$4,$3,1,'create','calendar') ON CONFLICT DO NOTHING",
+    ).bind(&who.organization_id).bind(who.sub).bind(id).bind(&Sha256::digest(&body)[..])
+     .execute(&mut *tx).await?.rows_affected();
+    if claimed == 0 {
+        return Err(crate::routes::REPLAY);
+    }
     tx.commit().await?;
     Ok(Json(created))
 }
