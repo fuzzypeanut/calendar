@@ -84,15 +84,29 @@ done
 ! docker logs "$project-api" 2>&1 | grep "$owner" >/dev/null || { echo 'FAIL the log names a member'; exit 1; }
 echo 'PASS every withdrawal stops refreshes within 5 seconds on two replicas, keeps the calendar, is logged without names, and ends when access returns'
 
-# A feed that takes 9 seconds, while access ends after the first.
-calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/slow.ics',next_refresh=now() WHERE owner_id='$owner'"
-for _ in $(seq 1 60); do [[ "$(row 'fence IS NOT NULL')" != t ]] || break; sleep .2; done
-expect 'the slow download' "$(row 'fence IS NOT NULL')" t
-before=$(row refreshed_at)
-access_policy grant
-sleep 12
-expect 'a slow download whose owner lost access' "$(row "fence IS NULL AND next_refresh<=now() AND denied_at IS NOT NULL AND last_error IS NULL")" t
+# Access ends while a download runs. Starting the installer of a policy can take longer than Calendar waits for a feed, so it
+# starts first. Its policy file is a named pipe: opening it for writing waits until the installer reads, and the policy goes
+# through only when the gate opens. The feed holds the download until then.
+coproc gate { compose exec -T postgres sh -ec 'exec 3>/fixture/policy-access-gate; echo ready; read -r _; cat /fixture/policy-access-grant >&3'; }
+gate_done=$gate_PID
+access_policy gate &
+installer=$!
+read -r -t 120 _ <&"${gate[0]}" || { echo 'FAIL the installer did not read its policy'; exit 1; }
+exec {feed_log}< <(docker logs -f "$project-feed" 2>&1)
+before=$(calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/held.ics',fence=NULL,next_refresh=now() WHERE owner_id='$owner' RETURNING refreshed_at")
+line=
+while [[ "$line" != HELD ]]; do
+    read -r -t 60 line <&"$feed_log" || { echo 'FAIL the held download did not start'; exit 1; }
+done
+echo open >&"${gate[1]}"
+exec {feed_log}<&-
+wait "$installer"
+wait "$gate_done"
+dropped="fence IS NULL AND next_refresh<=now() AND denied_at IS NOT NULL AND last_error IS NULL"
+for _ in $(seq 1 60); do [[ "$(row "$dropped")" != t ]] || break; sleep .5; done
+expect 'a slow download whose owner lost access' "$(row "$dropped")" t
 expect 'the last refresh of a slow download' "$(row refreshed_at)" "$before"
+calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/slow.ics' WHERE owner_id='$owner'"
 access_policy current
 soon
 at=$(clock)

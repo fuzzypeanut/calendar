@@ -41,6 +41,14 @@ class Feed(BaseHTTPRequestHandler):
             except OSError:
                 pass
             print("SENT", self.path, sent, flush=True)
+        elif self.path == "/held.ics":
+            # Never ends by itself. The test reads HELD in the log and then ends the owner's access.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/calendar")
+            self.end_headers()
+            self.wfile.write(Path("/fixture/subscription.ics").read_bytes()[:20])
+            print("HELD", flush=True)
+            time.sleep(60)
         elif self.path == "/stalled.ics":
             # Something arrives every 2 seconds, but the whole takes longer than the 12 seconds that Calendar waits.
             content = Path("/fixture/subscription.ics").read_bytes()

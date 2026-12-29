@@ -812,6 +812,7 @@ def subscription_access(step):
         if directory := current.get("sharing_directory"):
             removed["sharing_directory"] = {**directory, "visibleAccounts": [a for a in directory["visibleAccounts"] if a != ACTOR]}
         write("policy-access-member", removed)
+        os.mkfifo(ROOT / "policy-access-gate")
         write("policy-access-organization", {**current, "organization": {"allow": [a for a in current["organization"]["allow"] if a != ACTION]}})
     elif step == "add":
         request(dict(operation="add", id=str(uuid4()), name="Access fixture", url="https://fp-client:10443/calendar.ics", minutes=15), path="subscriptions")
