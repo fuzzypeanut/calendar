@@ -121,17 +121,22 @@ async fn stored(app: &App, who: &Claims, q: &EventQuery, limit: usize) -> Result
     let organizer: Option<(Uuid,String,bool)> = sqlx::query_as(
         "SELECT account_id,address,cancelled FROM calendar_mail_organizers WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3",
     ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch_optional(&app.db).await?;
-    let responses: Vec<(String,String,String)> = sqlx::query_as(
+    let mut db = app.db.acquire().await?;
+    let mut rows = sqlx::query_as::<_, (String,String,String)>(
         "SELECT r.attendee,r.response,r.occurrence FROM calendar_email_responses r JOIN calendar_events e
           ON e.organization_id=r.organization_id AND e.owner_id=r.owner_id AND e.id=r.event_id
           AND e.revision=r.sequence
          WHERE r.organization_id=$1 AND r.owner_id=$2 AND r.event_id=$3",
-    ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch_all(&app.db).await?;
+    ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch(&mut *db);
+    let mut responses = Vec::new();
+    while let Some((attendee,response,occurrence)) = rows.try_next().await? {
+        // 512 for the names of the fields and the object around them.
+        room.take(attendee.len() + response.len() + occurrence.len() + 512)?;
+        responses.push(json!({"attendee":attendee,"response":response,"occurrence":occurrence,"provenance":"unverified-email"}));
+    }
     Ok(json!({"operations":operations,"organizer":organizer.map(|(account_id,address,cancelled)|
         json!({"accountId":account_id,"address":address,"cancelled":cancelled})),
-        "responses":responses.into_iter().map(|(attendee,response,occurrence)|
-            json!({"attendee":attendee,"response":response,"occurrence":occurrence,"provenance":"unverified-email"}))
-            .collect::<Vec<_>>()}))
+        "responses":responses}))
 }
 
 /// An operation is a small object around one long calendar text.
@@ -172,10 +177,16 @@ async fn submit(app: &App, who: &Claims, input: &Preparation, limit: usize) -> R
          LIMIT 301",
     ).bind(&who.organization_id).bind(who.sub).bind(input.event_id).fetch_all(&mut *tx).await?;
     if prior.len() > 300 { return Err(routes::RESULT_LIMIT); }
-    let overrides: Vec<(NaiveDate,Option<DbJson<Details>>)> = sqlx::query_as(
+    let mut rows = sqlx::query_as::<_, (NaiveDate,Option<DbJson<Details>>)>(
         "SELECT occurrence_date,details FROM calendar_event_overrides
          WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 ORDER BY occurrence_date LIMIT 100",
-    ).bind(&who.organization_id).bind(who.sub).bind(input.event_id).fetch_all(&mut *tx).await?;
+    ).bind(&who.organization_id).bind(who.sub).bind(input.event_id).fetch(&mut *tx);
+    let mut overrides = Vec::new();
+    while let Some(row) = rows.try_next().await? {
+        room.take(row.1.as_ref().map_or(0, |details| details.weight()))?;
+        overrides.push(row);
+    }
+    drop(rows);
     if overrides.len() >= 100 { return Err(routes::RESULT_LIMIT); }
     let now = Utc::now();
     let mut recipients = std::collections::BTreeMap::new();

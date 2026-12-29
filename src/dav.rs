@@ -7,6 +7,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use futures_util::TryStreamExt;
 use quick_xml::{Reader, events::Event as Xml};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -376,15 +377,22 @@ async fn write(
         if shared {
             // Like the browser, editors may not replace or remove scheduling or reminder
             // data, nor content that is private to them, including on exceptions.
-            let overrides: Vec<Option<sqlx::types::Json<crate::event::Details>>> = sqlx::query_scalar(
-                "SELECT details FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3",
-            ).bind(&who.organization_id).bind(owner).bind(current.id).fetch_all(&mut *tx).await?;
             let restricted = |details: &crate::event::Details| {
                 !details.attendees.is_empty() || !details.reminders.is_empty()
                     || details.permitted(who.sub, access) < Access::Editor
             };
-            if restricted(&current.details.0) || overrides.iter().flatten().any(|details| restricted(&details.0)) {
+            if restricted(&current.details.0) {
                 return Err(STALE);
+            }
+            // One row at a time and without its long texts: a series can have thousands of changed occurrences.
+            let mut overrides = sqlx::query_scalar::<_, sqlx::types::Json<crate::event::Details>>(
+                "SELECT details || '{\"description\":\"\",\"location\":\"\"}' FROM calendar_event_overrides
+                 WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND details IS NOT NULL",
+            ).bind(&who.organization_id).bind(owner).bind(current.id).fetch(&mut *tx);
+            while let Some(details) = overrides.try_next().await? {
+                if restricted(&details.0) {
+                    return Err(STALE);
+                }
             }
         }
         let revision=current.revision.checked_add(1).ok_or(INVALID)?;

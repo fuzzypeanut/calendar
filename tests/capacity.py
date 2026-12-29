@@ -80,6 +80,24 @@ def multiget(wanted, book):
     return given, requests, cut
 
 
+def editors():
+    """An editor's device writes to a series with 4,000 private occurrences of 8,192 characters each."""
+    book = "00000000-0000-4000-8000-00000000cafd"
+    path = f"calendars/{book}/{book}.ics"
+    device = dict(actor=OTHER, books=(book,))
+    _, headers = dav(path, method="GET", expected=200, **device)
+
+    def remove(_):
+        return dav(path, method="DELETE", headers={"If-Match": headers["ETag"]}, expected=None, **device)
+
+    with ThreadPoolExecutor(6) as pool:
+        answers = list(pool.map(remove, range(6)))
+    # 412: the series has occurrences that are private to its owner. 503: no place in time.
+    assert 412 in answers and set(answers) <= {412, 503}, answers
+    dav(path, method="GET", expected=200, **device)
+    print("PASS an editor's device cannot remove a series with thousands of private occurrences, and Calendar keeps working")
+
+
 def files():
     assert request(path="export", query="?calendarId=" + BOOK, expected=422)["code"] == "EXPORT_TOO_LARGE"
     uids, after, parts = [], "", 0
@@ -133,5 +151,6 @@ def others():
 if __name__ == "__main__":
     web()
     devices()
+    editors()
     files()
     others()

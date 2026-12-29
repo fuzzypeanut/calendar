@@ -393,6 +393,8 @@ pub(crate) async fn mine(
     if range.end <= range.start || range.end - range.start > TimeDelta::days(94) {
         return Err(INVALID);
     }
+    // At most 2,000 small rows, but not for many requests at once.
+    let _slot = app.capacity.enter(who.sub, crate::capacity::Lane::Small).await?;
     let rows = sqlx::query_as(
         "SELECT b.id, b.revision, b.resource_id, r.name, b.schedule,
                 (r.open AND b.cancelled_at IS NULL AND NOT EXISTS (

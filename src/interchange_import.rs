@@ -819,26 +819,25 @@ pub(crate) async fn store_event(
     if affected.rows_affected() != 1 {
         return Err(STALE);
     }
-    let private_exceptions: Vec<(NaiveDate, DbJson<crate::event::Visibility>)> =
-        sqlx::query_as(
-            "SELECT occurrence_date, details->'visibility' FROM calendar_event_overrides
-         WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3
-         AND details->'visibility'->>'kind' IN ('private','custom')",
-        )
-        .bind(&who.organization_id)
-        .bind(owner)
-        .bind(id)
-        .fetch_all(&mut *db)
-        .await?;
-    let private_exceptions: BTreeMap<_, _> = private_exceptions.into_iter().collect();
-    sqlx::query("DELETE FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3")
-        .bind(&who.organization_id).bind(owner).bind(id).execute(&mut *db).await?;
+    // The occurrences that the file still names keep their row until its privacy has been read.
+    let dates: Vec<NaiveDate> = event.exceptions.keys().copied().collect();
+    sqlx::query(
+        "DELETE FROM calendar_event_overrides
+         WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND occurrence_date <> ALL($4)",
+    ).bind(&who.organization_id).bind(owner).bind(id).bind(&dates).execute(&mut *db).await?;
     for (date, mut details) in event.exceptions {
         if let Some(details) = &mut details {
             details.calendar_id = calendar;
             details.repeat = None;
-            if let Some(privacy) = private_exceptions.get(&date) {
-                details.visibility = privacy.0.clone();
+            let privacy: Option<DbJson<crate::event::Visibility>> = if operation == "create" { None } else {
+                sqlx::query_scalar(
+                    "SELECT details->'visibility' FROM calendar_event_overrides
+                     WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND occurrence_date=$4
+                     AND details->'visibility'->>'kind' IN ('private','custom')",
+                ).bind(&who.organization_id).bind(owner).bind(id).bind(date).fetch_optional(&mut *db).await?
+            };
+            if let Some(privacy) = privacy {
+                details.visibility = privacy.0;
             } else if operation == "update"
                 && !matches!(event.details.visibility, crate::event::Visibility::Default)
             {
@@ -852,7 +851,9 @@ pub(crate) async fn store_event(
             .unwrap_or_default();
         sqlx::query(
             "INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date,details,timed,all_day)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (organization_id,owner_id,event_id,occurrence_date)
+             DO UPDATE SET details=EXCLUDED.details,timed=EXCLUDED.timed,all_day=EXCLUDED.all_day",
         ).bind(&who.organization_id).bind(owner).bind(id).bind(date).bind(details.map(DbJson))
             .bind(timed).bind(all_day).execute(&mut *db).await?;
     }
