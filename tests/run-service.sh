@@ -98,7 +98,8 @@ if [[ "${CALENDAR_SUBSCRIPTION_TEST:-0}" == 1 ]]; then
         python -B /tests/subscription_fixture.py >/dev/null
     egress=(-v "$root/client/subscription-policy.json:/run/fp/application/egress/calendar-subscriptions.json:ro")
 fi
-docker run -d --name "$project-api" --network "$network" --network-alias client \
+# With the memory that the package declares.
+docker run -d --name "$project-api" --network "$network" --network-alias client --memory 128m --memory-swap 128m \
     --read-only --cap-drop ALL --security-opt no-new-privileges -v "$root/client:/run/fp/workload:ro" \
     -v "$root/client:/fixture:ro" "${egress[@]}" "$CALENDAR_IMAGE" >/dev/null
 docker stop "$project-audit" >/dev/null
@@ -254,6 +255,26 @@ SQL
             done
             [[ "$delivered" == 3 ]]
             echo 'PASS platform Audit attributes shared-calendar CalDAV create, update and delete to the editor'
+            # As many events as one answer may hold, each with the longest description.
+            compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_m PGPASSWORD="$(cat /fixture/second-migration)"
+                exec psql -Xq -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
+INSERT INTO calendars (organization_id,owner_id,id,name,color)
+VALUES ('calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','00000000-0000-4000-8000-00000000beef','Hostile fixture','#23716c');
+INSERT INTO calendar_events (organization_id,owner_id,calendar_id,id,details,all_day)
+SELECT 'calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','00000000-0000-4000-8000-00000000beef',gen_random_uuid(),
+    jsonb_build_object('title','Hostile fixture ' || item,'description',repeat('x',8192),'location','',
+        'calendarId','00000000-0000-4000-8000-00000000beef',
+        'when',jsonb_build_object('kind','allDay','start','2026-12-08','end','2026-12-09')),
+    daterange('2026-12-08','2026-12-09')
+FROM generate_series(1,2000) AS item;
+SQL
+            hostile=0
+            fixture hostile || hostile=$?
+            docker stats --no-stream --format 'MEASURED memory after the hostile requests: {{.MemUsage}}' "$project-api"
+            alive=$(docker inspect "$project-api" --format '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}')
+            [[ "$hostile" == 0 && "$alive" == 'true false 0' ]] || {
+                echo "FAIL hostile requests: exit $hostile; Calendar running, out of memory, restarts: $alive"; exit 1; }
+            echo 'PASS Calendar stays within its 128 MiB under hostile requests'
         fi
         booking_audited=0
         for _ in $(seq 1 20); do

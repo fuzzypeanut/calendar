@@ -1,5 +1,6 @@
 """Exercise Calendar over mTLS with real Authorization and Audit in a disposable stack."""
 import base64
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import json
@@ -742,8 +743,9 @@ def interchange():
 
 
 def subscription_setup(address):
-    write("subscription-policy.json", {"destinations":[dict(origin="https://fp-client:10443", address=address,
-        ca=(ROOT / "ca.crt").read_text())]})
+    # DNS gives "client" the private address of Calendar itself, where no feed listens.
+    write("subscription-policy.json", {"destinations":[dict(origin=f"https://{name}:10443", address=address,
+        ca=(ROOT / "ca.crt").read_text()) for name in ("fp-client", "client")]})
     write("subscription.ics", "\r\n".join([
         "BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Subscription test//EN","BEGIN:VEVENT",
         "UID:test-subscription@example.test","DTSTAMP:20261208T120000Z","SUMMARY:Read-only subscription fixture",
@@ -780,10 +782,20 @@ def subscriptions():
             break
         time.sleep(1)
     assert failures==["downloadFailed"]
-    for id in (sub["id"],redirect["id"]):
+    # The name of an approved destination is never looked up: the download goes to the address that the operator approved.
+    pinned = dict(sub,id=str(uuid4()),name="Pinned fixture",url="https://client:10443/calendar.ics")
+    request(pinned,path="subscriptions")
+    for _ in range(30):
+        found, = [item for item in request(path="subscriptions")["items"] if item["id"]==pinned["id"]]
+        if found["refreshedAt"] or found["lastError"]:
+            break
+        time.sleep(1)
+    assert found["refreshedAt"] and not found["lastError"],found
+    assert len(request(query=RANGE + "&calendarId=" + pinned["id"]))==1
+    for id in (sub["id"],redirect["id"],pinned["id"]):
         request(dict(operation="remove",id=id),path="subscriptions")
     assert request(path="subscriptions")["items"]==[]
-    print("PASS projected HTTPS subscriptions, destination denial, no external redirect, read-only events and refresh interval")
+    print("PASS projected HTTPS subscriptions, destination denial, no external redirect, the approved address whatever DNS says, read-only events and refresh interval")
 
 
 def subscription_access(step):
@@ -1255,5 +1267,47 @@ def mail_scheduling():
     print("PASS Mail operation persistence and replay, recipient privacy, unverified RSVP and cursor validation, organizer revisions and cancellation")
 
 
+def hostile():
+    """Many expensive requests at once, over the full calendar that run-service.sh makes."""
+    book = "00000000-0000-4000-8000-00000000beef"
+    tls = ssl.create_default_context(cafile=ROOT / "ca.crt")
+    tls.load_cert_chain(ROOT / "tls.crt", ROOT / "tls.key")
+    home = PATH.rsplit("/", 1)[0] + "/dav/calendars/" + book + "/"
+    query = b'<C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">'
+    events = b"".join(vevent(f"hostile-{n}@example.test", "x" * 250).split(b"VERSION:2.0\r\n")[1].removesuffix(b"END:VCALENDAR\r\n")
+                      for n in range(490))
+    kinds = {
+        "read everything": ("REPORT", home, query + b"<D:prop><D:getetag/><C:calendar-data/></D:prop></C:calendar-query>"),
+        "junk XML": ("REPORT", home, query + b"<D:prop>" * 100 + b"x" * 60_000),
+        "many events in a resource": ("PUT", home + "hostile.ics", b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + events + b"END:VCALENDAR\r\n"),
+        "list everything": ("GET", PATH + RANGE + "&calendarId=" + book, None),
+    }
+
+    def call(kind):
+        method, url, body = kinds[kind]
+        claims = {} if method == "GET" else dict(device_protocol="caldav", device_books=[book])
+        headers = {"Depth": "1", "Authorization": "Bearer " + proof(ORG, ACTOR, **claims)}
+        if method == "PUT":
+            headers["If-None-Match"] = "*"
+        try:
+            response = urlopen(Request(url, data=body, method=method, headers=headers), context=tls, timeout=90)
+        except HTTPError as error:
+            response = error
+        with response:
+            response.read()
+            return kind, response.status
+
+    with ThreadPoolExecutor(48) as pool:
+        answers = Counter(pool.map(call, list(kinds) * 36))
+    print("MEASURED 144 hostile requests, 48 at once:", dict(answers), flush=True)
+    # A proof that waited for longer than its 5 seconds gives 401.
+    assert {status for _, status in answers} <= {200, 207, 400, 401, 413, 422, 503}, answers
+    for kind in kinds:
+        assert any(name == kind and status not in (401, 503) for name, status in answers), (kind, answers)
+    dav("calendars/")
+    assert request(path="calendars")
+    print("PASS 144 expensive requests, 48 at once, are answered or refused, and Calendar works afterwards")
+
+
 if __name__ == "__main__":
-    {"prepare": prepare, "changes": changes, "two-deployments": lambda: two_deployments(sys.argv[2]), "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "subscription-access": lambda: subscription_access(sys.argv[2]), "caldav": caldav, "caldav-shared": caldav_shared, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
+    {"prepare": prepare, "changes": changes, "two-deployments": lambda: two_deployments(sys.argv[2]), "after-restart": after_restart, "measure": measure, "measure-recurrence": lambda: measure(471), "increment-two": increment_two, "interchange": interchange, "provider-replay": provider_replay, "subscription-setup": lambda: subscription_setup(sys.argv[2]), "subscriptions": subscriptions, "subscription-access": lambda: subscription_access(sys.argv[2]), "caldav": caldav, "caldav-shared": caldav_shared, "hostile": hostile, "caldav-group-write": caldav_group_write, "caldav-group-withdrawn": caldav_group_withdrawn, "legacy-event": legacy_event, "group-sharing": group_sharing, "group-withdrawn": group_withdrawn, "mail-scheduling": mail_scheduling, "collaboration-create": collaboration_create, "collaboration-after-restart": collaboration_after_restart}[sys.argv[1]]()
