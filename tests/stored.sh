@@ -24,6 +24,13 @@ SELECT organization_id,owner_id,id,date '2031-01-01' + n FROM (
 SQL
 fixture limits stored-exceptions
 calendar_sql <<SQL
+INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date)
+SELECT organization_id,owner_id,id,date '2032-01-01' + n FROM (
+    SELECT organization_id,owner_id,id FROM calendar_events WHERE calendar_id='$second' AND details->>'title'='Filler'
+    ORDER BY id LIMIT 200) AS filler CROSS JOIN generate_series(1,100) n LIMIT 19999;
+SQL
+fixture limits stored-cancelled
+calendar_sql <<SQL
 DELETE FROM calendar_events WHERE calendar_id IN ('$full','$second');
 INSERT INTO calendar_resources (organization_id,id,name,kind,open,max_minutes,advance_days,max_occurrences)
 VALUES ('calendar-test','00000000-0000-4000-8000-00000000dddd','Limit room','room',true,60,366,1);

@@ -496,8 +496,11 @@ pub(crate) async fn change(
             Err(REPLAY)
         };
     }
-    // Only a write that can add something is counted. Deleting is always possible.
+    // Only a write that can add something is counted. Deleting an event is always possible.
     let mut adds = details.is_some() && (previous_revision == 0 || occurrence.is_some());
+    // Cancelling one occurrence stores a row as well.
+    let cancels = details.is_none() && scope == Scope::Occurrence && occurrence.is_some();
+    let mut destination = details.as_ref().and_then(|details| details.calendar_id);
     let owner = if previous_revision == 0 {
         if let Some(calendar) = details.as_ref().and_then(|event| event.calendar_id) {
             let (owner, access) = sharing::calendar_access(&app, &mut tx, &who, calendar, true).await?;
@@ -519,6 +522,9 @@ pub(crate) async fn change(
             "SELECT owner_id,calendar_id,details FROM calendar_events WHERE organization_id=$1 AND id=$2 AND revision=$3"
         ).bind(&who.organization_id).bind(id).bind(previous_revision).fetch_optional(&mut *tx).await?.ok_or(STALE)?;
         adds |= details.as_ref().is_some_and(|value| value.calendar_id != calendar);
+        if cancels {
+            destination = calendar;
+        }
         crate::subscriptions::check_writable(&mut tx,&who.organization_id,owner,calendar).await?;
         if source.repeat.is_some()
             && details
@@ -611,8 +617,7 @@ pub(crate) async fn change(
             return Err(INVALID);
         }
     }
-    let destination = details.as_ref().and_then(|details| details.calendar_id);
-    let held = if adds {
+    let held = if adds || cancels {
         Some(Holdings::read(&mut tx, &who.organization_id, owner, destination).await?)
     } else {
         None
@@ -630,7 +635,11 @@ pub(crate) async fn change(
         )
         .await?;
         if let Some(held) = held {
-            held.check(&mut tx, &who.organization_id, owner, destination).await?;
+            if cancels {
+                held.check_cancelled(&mut tx, &who.organization_id, owner, destination).await?;
+            } else {
+                held.check(&mut tx, &who.organization_id, owner, destination).await?;
+            }
         }
         tx.commit().await?;
         return Ok(Json(Changed { id, revision }));

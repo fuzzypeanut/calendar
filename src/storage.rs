@@ -38,26 +38,47 @@ impl Holdings {
     pub(crate) async fn read(
         db: &mut PgConnection, organization: &str, owner: Uuid, calendar: Option<Uuid>,
     ) -> Result<Self, Fault> {
-        Ok(sqlx::query_as(
-            "WITH own AS MATERIALIZED (
-                 SELECT e.id,e.calendar_id IS NOT DISTINCT FROM $3::uuid AS here FROM calendar_events e
-                 WHERE e.organization_id=$1 AND e.owner_id=$2 AND NOT EXISTS (
-                     SELECT 1 FROM calendar_subscriptions s
-                     WHERE s.organization_id=$1 AND s.owner_id=$2 AND s.calendar_id=e.calendar_id)
-             ), changed AS (
-                 SELECT own.here FROM calendar_event_overrides o JOIN own ON own.id=o.event_id
-                 WHERE o.organization_id=$1 AND o.owner_id=$2
-             )
-             SELECT e.*,x.* FROM
-                 (SELECT count(*) FILTER (WHERE here) AS calendar_events,count(*) AS events FROM own) e,
-                 (SELECT count(*) FILTER (WHERE here) AS calendar_exceptions,count(*) AS exceptions FROM changed) x",
-        ).bind(organization).bind(owner).bind(calendar).fetch_one(db).await?)
+        let subscribed: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT calendar_id FROM calendar_subscriptions WHERE organization_id=$1 AND owner_id=$2",
+        ).bind(organization).bind(owner).fetch_all(&mut *db).await?;
+        // Right after an import the database has no statistics yet and would compare every event with every exception,
+        // which takes a minute at the limit. Without nested loops it takes 30 milliseconds.
+        sqlx::query("SET LOCAL enable_nestloop=off").execute(&mut *db).await?;
+        let holdings = sqlx::query_as(
+            "SELECT e.*,x.* FROM (
+                 SELECT count(*) FILTER (WHERE calendar_id IS NOT DISTINCT FROM $3::uuid) AS calendar_events,count(*) AS events
+                 FROM calendar_events
+                 WHERE organization_id=$1 AND owner_id=$2 AND (calendar_id IS NULL OR calendar_id<>ALL($4))
+             ) e, (
+                 SELECT count(*) FILTER (WHERE s.calendar_id IS NOT DISTINCT FROM $3::uuid) AS calendar_exceptions,
+                     count(*) AS exceptions
+                 FROM calendar_event_overrides o JOIN calendar_events s
+                     ON (s.organization_id,s.owner_id,s.id)=(o.organization_id,o.owner_id,o.event_id)
+                 WHERE o.organization_id=$1 AND o.owner_id=$2 AND (s.calendar_id IS NULL OR s.calendar_id<>ALL($4))
+             ) x",
+        ).bind(organization).bind(owner).bind(calendar).bind(&subscribed).fetch_one(&mut *db).await?;
+        sqlx::query("SET LOCAL enable_nestloop=on").execute(db).await?;
+        Ok(holdings)
+    }
+
+    /// Like `check`, for a write that only cancels an occurrence. It has twice the room, so that a member who may not
+    /// change any further occurrence can still cancel one.
+    pub(crate) async fn check_cancelled(
+        self, db: &mut PgConnection, organization: &str, owner: Uuid, calendar: Option<Uuid>,
+    ) -> Result<(), Fault> {
+        self.check_within(db, organization, owner, calendar, 2).await
     }
 
     /// Refuse a transaction that added something beyond a limit. `self` was read before it wrote. Call this last: it
     /// waits for other writers of the same owner, so that two of them cannot pass the limit together.
     pub(crate) async fn check(
         self, db: &mut PgConnection, organization: &str, owner: Uuid, calendar: Option<Uuid>,
+    ) -> Result<(), Fault> {
+        self.check_within(db, organization, owner, calendar, 1).await
+    }
+
+    async fn check_within(
+        self, db: &mut PgConnection, organization: &str, owner: Uuid, calendar: Option<Uuid>, room: i64,
     ) -> Result<(), Fault> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
             .bind(format!("calendar-storage:{organization}:{owner}")).execute(&mut *db).await?;
@@ -68,8 +89,8 @@ impl Holdings {
         {
             return Err(EVENT_LIMIT);
         }
-        if exceeds(self.calendar_exceptions, after.calendar_exceptions, CALENDAR_EXCEPTIONS)
-            || exceeds(self.exceptions, after.exceptions, MEMBER_EXCEPTIONS)
+        if exceeds(self.calendar_exceptions, after.calendar_exceptions, room * CALENDAR_EXCEPTIONS)
+            || exceeds(self.exceptions, after.exceptions, room * MEMBER_EXCEPTIONS)
         {
             return Err(EXCEPTION_LIMIT);
         }

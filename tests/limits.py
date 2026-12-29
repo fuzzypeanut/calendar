@@ -184,6 +184,15 @@ def stored_exceptions():
     print("PASS a calendar takes 20,000 changed occurrences, and one can still be cancelled")
 
 
+def stored_cancelled():
+    """40,000 occurrences of the second calendar are cancelled."""
+    series = (ROOT / "counted-series").read_text()
+    cancel = dict(operation="delete", id=series, revision=2, scope="occurrence", occurrence="2026-12-11")
+    assert request(cancel, revision=2, actor=OTHER, expected=409)["code"] == "EXCEPTION_LIMIT"
+    request(dict(operation="delete", id=series, revision=2), revision=2, actor=OTHER)
+    print("PASS a calendar takes 40,000 cancelled occurrences, and the series can still be deleted")
+
+
 def stored_bookings():
     """The member has 499 upcoming reservations."""
     start = (datetime.now(timezone.utc) + timedelta(days=60)).replace(minute=0, second=0, microsecond=0)
@@ -221,4 +230,4 @@ def audited():
 if __name__ == "__main__":
     {"many-groups": many_groups, "audited": audited, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
      "invitations": invitations, "stored-prepare": stored_prepare, "stored-calendar": stored_calendar,
-     "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-bookings": stored_bookings}[sys.argv[1]]()
+     "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-cancelled": stored_cancelled, "stored-bookings": stored_bookings}[sys.argv[1]]()

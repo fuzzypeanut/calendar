@@ -159,8 +159,9 @@ Events count for the owner of the calendar, whoever adds them. A write that
 goes beyond a limit is refused as a whole with `EVENT_LIMIT`,
 `EXCEPTION_LIMIT` or `BOOKING_LIMIT` (over CalDAV with the status `507`). An
 import counts what it would really store. Data that is already above a limit
-stays readable, and it can be changed and deleted. Cancelling one occurrence
-of a series is always possible. Subscribed calendars do not count: a member
+stays readable, and it can be changed and deleted. Only cancelling occurrences
+has twice the room of the second row, so a member at that limit can still
+cancel one, or delete the series. Subscribed calendars do not count: a member
 has at most 100 calendars, and one feed is limited to 240 KiB.
 
 One list or CalDAV answer still holds at most 2,000 events and 4,000 changed
