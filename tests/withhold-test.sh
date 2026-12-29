@@ -53,6 +53,13 @@ for command in hanging hanging_early; do
     ! kill -0 -- "-$(<"$work/pid")" 2>/dev/null || { echo "$command: a process is still running" >&2; exit 1; }
     grep -q 'did not end within 2 seconds' "$work/err"
 done
+# A caller that traces its commands: the trace holds no invitation either, and goes on afterwards.
+for command in plain strange; do
+    rm -f "$invitation"
+    (set -x; run_withheld "$work/raw" "$command" || true; : 'still traced') >"$work/out" 2>"$work/err"
+    if cat "$work/out" "$work/err" | tr -d '[:space:]' | grep -caF -e "$token" >/dev/null; then echo "$command: the trace shows the invitation" >&2; exit 1; fi
+    grep -qF "+ : 'still traced'" "$work/err"
+done
 # As the drivers call it: errexit stops them at a failed installation.
 if bash -c 'set -euo pipefail; source ./withhold.sh; run_withheld "$1" false; echo continued' _ "$work/raw" >"$work/out" 2>&1; then
     echo 'a failed installation went on' >&2; exit 1
