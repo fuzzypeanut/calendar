@@ -5,6 +5,16 @@ audit_count() { # audit_count ACTION
 SELECT count(*) FROM audit_record WHERE organization='calendar-test' AND payload->>'action'=:'action';
 SQL
 }
+# The service may mark a delivery and nothing else.
+[[ "$(compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_r PGPASSWORD="$(cat /fixture/second-runtime)"
+    exec psql -XAt -v ON_ERROR_STOP=1 -d fp_calendar' <<'SQL'
+SELECT NOT has_table_privilege('calendar_event_changes', 'UPDATE, DELETE, TRUNCATE')
+    AND NOT has_column_privilege('calendar_event_changes', 'operation', 'UPDATE')
+    AND has_column_privilege('calendar_event_changes', 'audit_delivered_at', 'UPDATE')
+    AND has_table_privilege('calendar_event_changes', 'INSERT');
+SQL
+)" == t ]]
+echo 'PASS the service cannot alter or delete a recorded change'
 # A delivered record comes back with other contents, which Audit refuses. It is the oldest one.
 calendar_sql <<'SQL'
 UPDATE calendar_event_changes SET audit_delivered_at=NULL,changed_at='2000-01-01' WHERE audit_id=(
