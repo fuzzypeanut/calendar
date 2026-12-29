@@ -81,7 +81,7 @@ def multiget(wanted, book):
 
 
 def editors():
-    """An editor's device writes to a series with 4,000 private occurrences of 8,192 characters each."""
+    """An editor's device writes to a series with 4,000 private occurrences of 8,192 characters, or 32 KiB, each."""
     book = "00000000-0000-4000-8000-00000000cafd"
     path = f"calendars/{book}/{book}.ics"
     device = dict(actor=OTHER, books=(book,))

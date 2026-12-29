@@ -14,7 +14,7 @@ SELECT 'calendar-test','bffffa2f-48e8-4113-9d7c-d0c24c34b64e','00000000-0000-400
         'repeat',jsonb_build_object('frequency','daily','interval',1,'end',jsonb_build_object('kind','never'))),
     daterange('2026-12-01','2026-12-02');
 INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date,details,all_day)
-SELECT organization_id,owner_id,id,day,(details - 'repeat') || jsonb_build_object('description',repeat('x',8192),
+SELECT organization_id,owner_id,id,day,(details - 'repeat') || jsonb_build_object('description',repeat(U&'\+01F4C5',8192),
     'visibility',jsonb_build_object('kind','private'),
     'when',jsonb_build_object('kind','allDay','start',day,'end',day + 1)),daterange(day,day + 1)
 FROM calendar_events CROSS JOIN LATERAL (SELECT date '2026-12-01' + item AS day FROM generate_series(1,4000) AS item) AS dates
