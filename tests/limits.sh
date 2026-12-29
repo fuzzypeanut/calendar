@@ -51,6 +51,39 @@ FROM calendars c CROSS JOIN generate_series(1,100) n
 WHERE c.owner_id='00000000-0000-4000-8000-00000000cccc' AND (n<=5 OR c.name='Too heavy');
 SQL
 fixture limits heavy-shares
+# 40 calendars with 990 changed occurrences each, whose texts are as long as a member can store: first all in the past,
+# then all within the range.
+calendar_sql <<'SQL'
+INSERT INTO calendars (organization_id,owner_id,id,name,color)
+SELECT 'calendar-test','00000000-0000-4000-8000-00000000dddd',gen_random_uuid(),'Changed ' || n,'#23716c' FROM generate_series(1,40) n;
+INSERT INTO calendar_grants (organization_id,owner_id,calendar_id,grantee_id,access)
+SELECT organization_id,owner_id,id,:'other',3 FROM calendars WHERE owner_id='00000000-0000-4000-8000-00000000dddd';
+INSERT INTO calendar_events (organization_id,owner_id,id,calendar_id,details,all_day)
+SELECT organization_id,owner_id,gen_random_uuid(),id,
+    jsonb_build_object('title','Changed series','description',repeat(U&'\+01F4C5',8192),'location','','calendarId',id,
+        'when',jsonb_build_object('kind','allDay','start',date '2026-12-07' - 360,'end',date '2026-12-07' - 359),
+        'repeat',jsonb_build_object('frequency','daily','interval',1,'end',jsonb_build_object('kind','count','count',360))),
+    daterange(date '2026-12-07' - 360,date '2026-12-07' - 359)
+FROM calendars CROSS JOIN generate_series(1,3) WHERE owner_id='00000000-0000-4000-8000-00000000dddd';
+INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date,details,all_day)
+SELECT organization_id,owner_id,id,day,(details - 'repeat') || jsonb_build_object(
+    'when',jsonb_build_object('kind','allDay','start',day,'end',day + 1)),daterange(day,day + 1)
+FROM calendar_events CROSS JOIN LATERAL (SELECT date '2026-12-07' - item AS day FROM generate_series(1,330) AS item) AS dates
+WHERE owner_id='00000000-0000-4000-8000-00000000dddd';
+SQL
+fixture limits changed-shares past
+calendar_sql <<'SQL'
+UPDATE calendar_event_overrides SET all_day='[2026-12-09,2026-12-10)',
+    details=details || '{"when":{"kind":"allDay","start":"2026-12-09","end":"2026-12-10"}}'
+WHERE owner_id='00000000-0000-4000-8000-00000000dddd';
+SQL
+fixture limits changed-shares now
+[[ "$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.RestartCount}}' "$project-api")" == 'true false 0' ]] ||
+    { echo 'FAIL Calendar ended while it read the changed occurrences of shared calendars'; exit 1; }
+calendar_sql <<'SQL'
+DELETE FROM calendar_events WHERE owner_id='00000000-0000-4000-8000-00000000dddd';
+DELETE FROM calendars WHERE owner_id='00000000-0000-4000-8000-00000000dddd';
+SQL
 calendar_sql <<'SQL'
 DELETE FROM calendar_events WHERE owner_id='00000000-0000-4000-8000-00000000cccc';
 DELETE FROM calendars WHERE owner_id='00000000-0000-4000-8000-00000000cccc';

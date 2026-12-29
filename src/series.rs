@@ -1,7 +1,6 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
-use futures_util::TryStreamExt;
 use serde::Deserialize;
 use sqlx::{PgConnection, postgres::types::PgRange, types::Json};
 use uuid::Uuid;
@@ -13,6 +12,10 @@ use crate::{
     recurrence::{RepeatEnd, RepeatError},
     routes::{Event, Limits, RESULT_LIMIT, Range, STALE, checked_bounds},
 };
+
+/// Rows with texts that one statement reads. A reader that stops at a limit has read at most these too many. A longer
+/// result would still be sent to the end, because the database does not know that nobody wants the rest.
+pub(crate) const TEXTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -36,11 +39,9 @@ struct Override {
     id: Uuid,
     revision: i64,
     occurrence: NaiveDate,
-    details: Option<Json<Details>>,
+    details: Json<Details>,
     start: Option<DateTime<Utc>>,
     end: Option<DateTime<Utc>>,
-    in_range: bool,
-    series_details: Json<Details>,
 }
 
 // The civil interval has a two-day margin for timezone offsets. Test the
@@ -64,11 +65,11 @@ pub(crate) async fn append_occurrences(
         .start_date
         .checked_sub_days(Days::new(368))
         .ok_or(INVALID)?;
-    // Read row by row, so that a limit ends the reading before the rest is held in memory.
-    let mut overrides = sqlx::query_as::<_, Override>(
-        "SELECT e.id,e.revision,o.occurrence_date AS occurrence,o.details,
-                lower(o.timed) AS start,upper(o.timed) AS end,e.details AS series_details,
-                coalesce(o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'),false) AS in_range
+    // First the keys, which are small and enough for the limit. Changed occurrences outside the range only take the
+    // place of a computed one, so their texts are never read.
+    let keys: Vec<(Uuid, NaiveDate, bool)> = sqlx::query_as(
+        "SELECT e.id,o.occurrence_date,
+                coalesce(o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'),false)
          FROM calendar_event_overrides o JOIN calendar_events e
          ON (e.organization_id,e.owner_id,e.id) = (o.organization_id,o.owner_id,o.event_id)
          WHERE o.organization_id=$1 AND o.owner_id=$2 AND ($9::uuid IS NULL OR e.calendar_id=$9)
@@ -77,44 +78,63 @@ pub(crate) async fn append_occurrences(
          LIMIT $10",
     ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
      .bind(range.start_date).bind(range.end_date).bind(earliest).bind(through).bind(calendar)
-     .bind(limits.exceptions as i64 + 1).fetch(&mut *db);
-    let mut replaced = HashSet::new();
-    while let Some(row) = overrides.try_next().await? {
-        if replaced.len() == limits.exceptions {
-            return Err(RESULT_LIMIT);
-        }
-        replaced.insert((row.id, row.occurrence));
-        if row.in_range {
-            let details = row.details.ok_or(UNAVAILABLE)?;
-            room.take(details.weight() + row.series_details.weight())?;
+     .bind(limits.exceptions as i64 + 1).fetch_all(&mut *db).await?;
+    if keys.len() > limits.exceptions {
+        return Err(RESULT_LIMIT);
+    }
+    let replaced: HashSet<_> = keys.iter().map(|&(id, date, _)| (id, date)).collect();
+    let mut shown: Vec<_> = keys.into_iter().filter(|key| key.2).map(|(id, date, _)| (id, date)).collect();
+    shown.sort_unstable();
+    for batch in shown.chunks(TEXTS) {
+        let (ids, dates): (Vec<Uuid>, Vec<NaiveDate>) = batch.iter().copied().unzip();
+        let masters: HashMap<Uuid, Json<Details>> = sqlx::query_as(
+            "SELECT id,details FROM calendar_events WHERE organization_id=$1 AND owner_id=$2 AND id=ANY($3)",
+        ).bind(&who.organization_id).bind(owner).bind(&ids).fetch_all(&mut *db).await?.into_iter().collect();
+        let rows: Vec<Override> = sqlx::query_as(
+            "SELECT e.id,e.revision,o.occurrence_date AS occurrence,o.details,lower(o.timed) AS start,upper(o.timed) AS end
+             FROM unnest($3::uuid[],$4::date[]) AS k(id,day)
+             JOIN calendar_event_overrides o ON o.organization_id=$1 AND o.owner_id=$2 AND (o.event_id,o.occurrence_date)=(k.id,k.day)
+             JOIN calendar_events e ON (e.organization_id,e.owner_id,e.id) = (o.organization_id,o.owner_id,o.event_id)
+             WHERE o.details IS NOT NULL",
+        ).bind(&who.organization_id).bind(owner).bind(&ids).bind(&dates).fetch_all(&mut *db).await?;
+        for row in rows {
+            let master = masters.get(&row.id).ok_or(UNAVAILABLE)?;
+            room.take(row.details.weight() + master.weight())?;
             output.push(Event {
                 id: row.id,
                 revision: row.revision,
-                details,
+                details: row.details,
                 start: row.start,
                 end: row.end,
                 editable: true,
                 occurrence: Some(row.occurrence),
-                series_details: Some(row.series_details),
+                series_details: Some(master.clone()),
             });
         }
     }
-    drop(overrides);
-    let mut found = sqlx::query_as::<_, Series>(
-        "SELECT id,revision,details,recurrence_cutoff FROM calendar_events
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM calendar_events
          WHERE organization_id=$1 AND owner_id=$2 AND details ? 'repeat' AND ($5::uuid IS NULL OR calendar_id=$5)
          AND coalesce(lower(all_day), (lower(timed) AT TIME ZONE 'UTC')::date) <= $3
          AND (recurrence_cutoff IS NULL OR recurrence_cutoff >= $4)
          AND (details#>>'{repeat,end,date}' IS NULL OR (details#>>'{repeat,end,date}')::date >= $4)
          LIMIT 201",
-    ).bind(&who.organization_id).bind(owner).bind(through).bind(earliest).bind(calendar).fetch(&mut *db);
-    let mut series = Vec::new();
-    while let Some(row) = found.try_next().await? {
-        room.take(row.details.weight())?;
-        series.push(row);
+    ).bind(&who.organization_id).bind(owner).bind(through).bind(earliest).bind(calendar).fetch_all(&mut *db).await?;
+    if ids.len() > 200 {
+        return Err(RESULT_LIMIT);
     }
-    drop(found);
-    if series.len() > 200 || output.len() > limits.events {
+    let mut series: Vec<Series> = Vec::new();
+    for batch in ids.chunks(TEXTS) {
+        let rows: Vec<Series> = sqlx::query_as(
+            "SELECT id,revision,details,recurrence_cutoff FROM calendar_events
+             WHERE organization_id=$1 AND owner_id=$2 AND id=ANY($3)",
+        ).bind(&who.organization_id).bind(owner).bind(batch).fetch_all(&mut *db).await?;
+        for row in rows {
+            room.take(row.details.weight())?;
+            series.push(row);
+        }
+    }
+    if output.len() > limits.events {
         return Err(RESULT_LIMIT);
     }
     for series in series {

@@ -102,6 +102,26 @@ def heavy_shares():
     print("PASS shared calendars with long texts are left out and named, and the member's own events stay")
 
 
+def changed_shares():
+    """40 shared calendars with 990 changed occurrences each. Three views of their recipient at once, and meanwhile the
+    views of a member who receives nothing. request() waits for five seconds at most."""
+    when = sys.argv[2]
+
+    def view(_):
+        answer = request(actor=OTHER, query=NAMED)
+        assert {"My own event", "Ordinary meeting"} <= titles(answer["items"])
+        return sum(row["name"].startswith("Changed ") for row in answer["omitted"])
+
+    with ThreadPoolExecutor(3) as pool:
+        views = pool.map(view, range(9))
+        others = [request(query=NAMED) for _ in range(20)]
+        left_out = set(views)
+    assert len(others) == 20
+    # The texts of the series alone fill the room after a few calendars; with those of the occurrences none fits.
+    assert len(left_out) == 1 and (0 < min(left_out) < 40 if when == "past" else left_out == {40}), left_out
+    print(f"PASS thousands of changed occurrences of shared calendars ({when}) delay neither their recipient nor another member")
+
+
 def invitations():
     first = request(path="invitations", actor=OTHER)
     names = [row["title"] for row in first]
@@ -241,6 +261,6 @@ def audited():
 
 
 if __name__ == "__main__":
-    {"many-groups": many_groups, "audited": audited, "give-up": give_up, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
+    {"many-groups": many_groups, "audited": audited, "give-up": give_up, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares, "changed-shares": changed_shares,
      "invitations": invitations, "stored-prepare": stored_prepare, "stored-calendar": stored_calendar,
      "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-cancelled": stored_cancelled, "stored-bookings": stored_bookings}[sys.argv[1]]()

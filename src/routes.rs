@@ -8,7 +8,6 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, NaiveDate, Utc};
-use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json as DbJson};
@@ -361,24 +360,28 @@ async fn read_range(
     work: &mut usize,
     room: &mut Room,
 ) -> Result<Vec<Event>, Fault> {
-    // Read row by row, so that a limit ends the reading before the rest is held in memory.
-    let mut rows = sqlx::query_as::<_, Event>(
-        "SELECT id, revision, details, lower(timed) AS start, upper(timed) AS end, true AS editable
-         FROM calendar_events WHERE organization_id = $1 AND owner_id = $2 AND NOT (details ? 'repeat')
+    // First which events, then their texts in small batches, so that a limit ends the reading soon.
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM calendar_events WHERE organization_id = $1 AND owner_id = $2 AND NOT (details ? 'repeat')
          AND (timed && tstzrange($3, $4, '[)') OR all_day && daterange($5, $6, '[)'))
          AND ($7::uuid IS NULL OR calendar_id=$7) LIMIT $8",
     ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
      .bind(range.start_date).bind(range.end_date).bind(calendar)
-     .bind(limits.events as i64 + 1).fetch(&mut *tx);
-    let mut events = Vec::new();
-    while let Some(event) = rows.try_next().await? {
-        if events.len() == limits.events {
-            return Err(RESULT_LIMIT);
-        }
-        room.take(event.details.weight())?;
-        events.push(event);
+     .bind(limits.events as i64 + 1).fetch_all(&mut *tx).await?;
+    if ids.len() > limits.events {
+        return Err(RESULT_LIMIT);
     }
-    drop(rows);
+    let mut events = Vec::new();
+    for batch in ids.chunks(crate::series::TEXTS) {
+        let rows: Vec<Event> = sqlx::query_as(
+            "SELECT id, revision, details, lower(timed) AS start, upper(timed) AS end, true AS editable
+             FROM calendar_events WHERE organization_id = $1 AND owner_id = $2 AND id = ANY($3)",
+        ).bind(&who.organization_id).bind(owner).bind(batch).fetch_all(&mut *tx).await?;
+        for event in rows {
+            room.take(event.details.weight())?;
+            events.push(event);
+        }
+    }
     crate::series::append_occurrences(tx, who, owner, calendar, range, limits, work, room, &mut events).await?;
     Ok(events)
 }

@@ -79,6 +79,31 @@ struct Exception {
     details: Option<Json<Details>>,
 }
 
+/// Changed occurrences in the order of their keys, read in small batches.
+struct Exceptions<'a> {
+    owner: Uuid,
+    keys: std::slice::Chunks<'a, (Uuid, NaiveDate)>,
+    read: std::vec::IntoIter<Exception>,
+}
+
+impl Exceptions<'_> {
+    async fn next(&mut self, db: &mut PgConnection, who: &Claims) -> Result<Option<Exception>, sqlx::Error> {
+        loop {
+            if let Some(row) = self.read.next() {
+                return Ok(Some(row));
+            }
+            let Some(batch) = self.keys.next() else { return Ok(None) };
+            let (ids, dates): (Vec<Uuid>, Vec<NaiveDate>) = batch.iter().copied().unzip();
+            self.read = sqlx::query_as::<_, Exception>(
+                "SELECT o.event_id, o.occurrence_date, o.details
+                 FROM unnest($3::uuid[],$4::date[]) AS k(id,day) JOIN calendar_event_overrides o
+                 ON o.organization_id=$1 AND o.owner_id=$2 AND (o.event_id,o.occurrence_date)=(k.id,k.day)
+                 ORDER BY o.event_id, o.occurrence_date",
+            ).bind(&who.organization_id).bind(self.owner).bind(ids).bind(dates).fetch_all(&mut *db).await?.into_iter();
+        }
+    }
+}
+
 fn component(
     series: &Series,
     details: &Details,
@@ -329,7 +354,7 @@ pub(crate) struct Selection<'a> {
 
 /// The rows that are held at one time while a calendar is read.
 const BATCH_BYTES: usize = 256 * 1024;
-const BATCH: i64 = 100;
+const BATCH: i64 = 16;
 
 /// Hand over each selected event as iCalendar text, in the order of the event IDs, until `visit` returns false. Only
 /// a small batch of rows and one event's text are held at a time.
@@ -388,11 +413,13 @@ pub(crate) async fn visit_resources(
             return Err(RESULT_LIMIT);
         }
         let ids: Vec<Uuid> = batch.iter().map(|series| series.id).collect();
-        let mut rows = sqlx::query_as::<_, Exception>(
-            "SELECT event_id, occurrence_date, details FROM calendar_event_overrides
+        // Only the keys, so that a limit leaves no texts unread.
+        let keys: Vec<_> = sqlx::query_as::<_, (Uuid, NaiveDate)>(
+            "SELECT event_id, occurrence_date FROM calendar_event_overrides
              WHERE organization_id=$1 AND owner_id=$2 AND event_id=ANY($3) ORDER BY event_id, occurrence_date",
-        ).bind(&who.organization_id).bind(owner).bind(ids).fetch(&mut *db);
-        let mut exception = rows.try_next().await?;
+        ).bind(&who.organization_id).bind(owner).bind(ids).fetch(&mut *db).try_collect().await?;
+        let mut rows = Exceptions { owner, keys: keys.chunks(crate::series::TEXTS), read: Vec::new().into_iter() };
+        let mut exception = rows.next(db, who).await?;
         for series in batch {
             let mut builder = Builder::new(series, who.sub, access, selection.range, limit, &mut work)?;
             while let Some(row) = exception.take_if(|row| row.event_id == builder.series.id) {
@@ -401,7 +428,7 @@ pub(crate) async fn visit_resources(
                     return Err(RESULT_LIMIT);
                 }
                 builder.exception(row)?;
-                exception = rows.try_next().await?;
+                exception = rows.next(db, who).await?;
             }
             if let Some(resource) = builder.finish(&mut work)?
                 && !visit(resource)?

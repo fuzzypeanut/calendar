@@ -7,7 +7,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use futures_util::TryStreamExt;
 use quick_xml::{Reader, events::Event as Xml};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -384,15 +383,17 @@ async fn write(
             if restricted(&current.details.0) {
                 return Err(STALE);
             }
-            // One row at a time and without its long texts: a series can have thousands of changed occurrences.
-            let mut overrides = sqlx::query_scalar::<_, sqlx::types::Json<crate::event::Details>>(
-                "SELECT details || '{\"description\":\"\",\"location\":\"\"}' FROM calendar_event_overrides
-                 WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND details IS NOT NULL",
-            ).bind(&who.organization_id).bind(owner).bind(current.id).fetch(&mut *tx);
-            while let Some(details) = overrides.try_next().await? {
-                if restricted(&details.0) {
-                    return Err(STALE);
-                }
+            // The same question for the changed occurrences, answered by the database: a series can have thousands of
+            // them. Whatever is not known to be open to the editor counts as restricted.
+            let hidden: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM calendar_event_overrides
+                 WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND details IS NOT NULL
+                 AND (coalesce(details->'attendees','[]')<>'[]' OR coalesce(details->'reminders','[]')<>'[]'
+                      OR (coalesce(details#>>'{visibility,kind}','default')='default'
+                          OR details#>>'{visibility,kind}'='custom' AND details#>'{visibility,actors}' ? $4) IS NOT TRUE))",
+            ).bind(&who.organization_id).bind(owner).bind(current.id).bind(who.sub.to_string()).fetch_one(&mut *tx).await?;
+            if hidden {
+                return Err(STALE);
             }
         }
         let revision=current.revision.checked_add(1).ok_or(INVALID)?;

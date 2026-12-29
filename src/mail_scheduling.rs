@@ -107,17 +107,20 @@ pub(crate) async fn list(State(app): State<Arc<App>>, headers: HeaderMap, Query(
 async fn stored(app: &App, who: &Claims, q: &EventQuery, limit: usize) -> Result<Value, Fault> {
     let mut room = Room::new(limit);
     let mut operations: Vec<Value> = Vec::new();
-    let mut db = app.db.acquire().await?;
-    let mut rows = sqlx::query_scalar::<_, Value>(
-        "SELECT request FROM calendar_mail_operations WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3
+    // Each can hold a long calendar text, so they are read one at a time, and none once the room is used up.
+    let keys: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT operation_id FROM calendar_mail_operations WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3
          ORDER BY sequence DESC,recipient,method LIMIT 300",
-    ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch(&mut *db);
-    while let Some(operation) = rows.try_next().await? {
+    ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch_all(&app.db).await?;
+    for key in keys {
+        let operation: Option<Value> = sqlx::query_scalar(
+            "SELECT request FROM calendar_mail_operations WHERE organization_id=$1 AND owner_id=$2 AND operation_id=$3",
+        ).bind(&who.organization_id).bind(who.sub).bind(key).fetch_optional(&app.db).await?;
+        // Its event was removed meanwhile.
+        let Some(operation) = operation else { continue };
         room.take(text_length(&operation))?;
         operations.push(operation);
     }
-    drop(rows);
-    drop(db);
     let organizer: Option<(Uuid,String,bool)> = sqlx::query_as(
         "SELECT account_id,address,cancelled FROM calendar_mail_organizers WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3",
     ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch_optional(&app.db).await?;
@@ -126,8 +129,8 @@ async fn stored(app: &App, who: &Claims, q: &EventQuery, limit: usize) -> Result
         "SELECT r.attendee,r.response,r.occurrence FROM calendar_email_responses r JOIN calendar_events e
           ON e.organization_id=r.organization_id AND e.owner_id=r.owner_id AND e.id=r.event_id
           AND e.revision=r.sequence
-         WHERE r.organization_id=$1 AND r.owner_id=$2 AND r.event_id=$3",
-    ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).fetch(&mut *db);
+         WHERE r.organization_id=$1 AND r.owner_id=$2 AND r.event_id=$3 LIMIT $4",
+    ).bind(&who.organization_id).bind(who.sub).bind(q.event_id).bind(limit as i64 / 512 + 1).fetch(&mut *db);
     let mut responses = Vec::new();
     while let Some((attendee,response,occurrence)) = rows.try_next().await? {
         // 512 for the names of the fields and the object around them.
