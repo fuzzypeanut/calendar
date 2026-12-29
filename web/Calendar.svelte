@@ -11,6 +11,7 @@
   import Invitations from './Invitations.svelte'
   import ImportCalendar from './ImportCalendar.svelte'
   import Subscriptions from './Subscriptions.svelte'
+  import OmittedCalendars from './OmittedCalendars.svelte'
   import Resources from './Resources.svelte'
   import ConnectedDevices from './ConnectedDevices.svelte'
   import MailScheduling from './MailScheduling.svelte'
@@ -19,8 +20,11 @@
   import type { Context } from './main'
   import {
     addDays, dateKey, days, interval, isAmbiguous, midnight, monthStart, moveMonth,
-    overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
+    overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Omissions, type Reservation, type View
   } from './dates'
+
+  import { explain } from './faults'
+  import { readEvents } from './range'
 
   type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean; locked?: boolean; source?: 'server' | 'organization'; unsaved?: boolean}
 
@@ -73,8 +77,10 @@
   let reminderMessages = $state<{key: string; title: string}[]>([])
   let acknowledged = new Set<string>()
   let reminderEntries = $state<Event[]>([])
+  let reminderGaps = $state<string[]>([])
   let calendarOptions = $state(false)
   let pendingInvitations = $state<number>()
+  let moreInvitations = $state(false)
   let searchOpen = $state(false)
   let searchField = $state<HTMLInputElement>()
   let searchToggle = $state<HTMLElement>()
@@ -94,7 +100,10 @@
     pendingInvitations = undefined
     context.request<{response: string}[]>('/invitations', {signal: controller.signal})
       .then(items => {
-        if (!controller.signal.aborted) pendingInvitations = items.filter(item => item.response === 'awaitingResponse').length
+        if (controller.signal.aborted) return
+        pendingInvitations = items.filter(item => item.response === 'awaitingResponse').length
+        // The first page holds the 100 earliest invitations. There may be more.
+        moreInvitations = items.length === 100
       }).catch(() => {})
     return () => controller.abort()
   })
@@ -177,11 +186,10 @@
     const dayBefore = addDays(day, -1)
     const end = addDays(day, 8)
     const refresh = new AbortController()
-    const query = new URLSearchParams({
-      start: midnight(dayBefore).toISOString(), end: midnight(end).toISOString(), startDate: dayBefore, endDate: end
-    })
-    context.request<Event[]>('/events?' + query, {signal:refresh.signal}).then(events => {
-      if (!refresh.signal.aborted) reminderEntries = events.filter(event => event.details.reminders?.length)
+    readEvents<Event>(context.request, dayBefore, end, '', refresh.signal).then(({events, missing}) => {
+      if (refresh.signal.aborted) return
+      reminderEntries = events.filter(event => event.details.reminders?.length)
+      reminderGaps = missing
     }).catch(() => { if (!refresh.signal.aborted) reminderEntries = [] })
     return () => refresh.abort()
   })
@@ -242,20 +250,35 @@
     exportBusy = true
     exportError = ''
     try {
-      const query = exportCalendar ? '?' + new URLSearchParams({calendarId:exportCalendar}) : ''
-      const response = await fetch('/api/v1/plugins/org.fuzzypeanut.calendar/export' + query, {
-        headers:{'X-FP-Organization': context.organization}, credentials:'same-origin',
-        redirect:'error', cache:'no-store', signal:context.signal
-      })
-      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/calendar')) {
-        throw new Error('Export failed')
+      // A calendar that does not fit into one file arrives in parts. Each part is a complete file.
+      const parts: Blob[] = []
+      let after: string | undefined
+      do {
+        const query = new URLSearchParams({parts:'true'})
+        if (exportCalendar) query.set('calendarId', exportCalendar)
+        if (after) query.set('after', after)
+        const response = await fetch('/api/v1/plugins/org.fuzzypeanut.calendar/export?' + query, {
+          headers:{'X-FP-Organization': context.organization}, credentials:'same-origin',
+          redirect:'error', cache:'no-store', signal:context.signal
+        })
+        if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/calendar')) {
+          throw new Error('Export failed')
+        }
+        const part = await response.blob()
+        parts.push(part)
+        const next = (await part.slice(0, 512).text()).match(/^X-FUZZYPEANUT-NEXT:([0-9a-f-]{36})\r$/m)?.[1]
+        if (next && next === after) throw new Error('Export failed')
+        after = next
+      } while (after)
+      for (const [index, part] of parts.entries()) {
+        const url = URL.createObjectURL(part)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = parts.length === 1 ? 'calendar.ics' : 'calendar-' + (index + 1) + '-of-' + parts.length + '.ics'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        await new Promise(resolve => setTimeout(resolve, 200))
       }
-      const url = URL.createObjectURL(await response.blob())
-      const link = document.createElement('a')
-      link.href = url
-      link.download = 'calendar.ics'
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
       exportOpen = false
     } catch {
       exportError = 'The calendar could not be exported. Check your access and try again.'
@@ -268,6 +291,7 @@
   let visibleDays = $derived(days(range.start, range.count))
   let miniDays = $derived(days(weekStart(monthStart(selected)), 42))
   let entries = $state<Event[]>([])
+  let missingDays = $state<string[]>([])
   let reservations = $state<Reservation[]>([])
   let booking = $state<Reservation>()
   let bookingOpen = $state(false)
@@ -283,7 +307,13 @@
       }
     }
   }
-  let calendars = $state<Calendar[]>([])
+  let allCalendars = $state<Calendar[]>([])
+  // Calendars that others share and that the member has left out of their own views.
+  let leftOut = $derived(allCalendars.filter(calendar => calendar.hidden))
+  let calendars = $derived(allCalendars.filter(calendar => !calendar.hidden))
+  let omitted = $state<Omissions>({omitted: [], moreOmitted: false})
+  let leaving = $state(false)
+  let leaveError = $state('')
   let hidden = $state<string[]>([])
   let calendarEditor = $state(false)
   let sharingCalendar = $state<Calendar>()
@@ -325,19 +355,22 @@
     const { start, end } = range
     void revision
     const filter = search.trim()
-    let current = true
+    const reading = new AbortController()
     loading = true
     error = ''
     entries = []
-    const query = new URLSearchParams({
-      start: midnight(start).toISOString(), end: midnight(end).toISOString(), startDate: start, endDate: end
-    })
-    if (filter) query.set('q', filter)
-    context.request<Event[]>('/events?' + query).then(
-      result => { if (current) entries = result },
-      failure => { if (current) error = message(failure) }
-    ).finally(() => { if (current) loading = false })
-    return () => { current = false }
+    missingDays = []
+    omitted = {omitted: [], moreOmitted: false}
+    readEvents<Event>(context.request, start, end, filter, reading.signal).then(
+      result => {
+        if (reading.signal.aborted) return
+        entries = result.events
+        missingDays = result.missing
+        omitted = result
+      },
+      failure => { if (!reading.signal.aborted) error = message(failure) }
+    ).finally(() => { if (!reading.signal.aborted) loading = false })
+    return () => reading.abort()
   })
 
   $effect(() => {
@@ -359,11 +392,27 @@
     void calendarRefresh
     let current = true
     context.request<Calendar[]>('/calendars').then(
-      result => { if (current) calendars = result },
+      result => { if (current) allCalendars = result },
       failure => { if (current) calendarError = message(failure) }
     )
     return () => { current = false }
   })
+
+  async function leaveOut(calendarId: string, hidden: boolean) {
+    if (leaving) return
+    leaving = true
+    leaveError = ''
+    try {
+      await context.request('/shares/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ calendarId, hidden }) })
+      calendarRefresh++
+      revision++
+    } catch (failure) {
+      leaveError = message(failure)
+    } finally {
+      leaving = false
+    }
+  }
 
   function toggleCalendar(id: string) {
     hidden = hidden.includes(id) ? hidden.filter(value => value !== id) : [...hidden, id]
@@ -406,7 +455,7 @@
   })
 
   function message(failure: unknown) {
-    return failure instanceof Error ? failure.message : 'Calendar could not complete the request.'
+    return explain(failure, 'Calendar could not complete the request.')
   }
 
   function navigate(direction: number) {
@@ -630,7 +679,7 @@
   <nav class="calendar-navigation" aria-label="Calendar navigation">
     <Button variant="tertiary" onclick={() => { calendarOptions = false; invitationInbox = true }}>
       <Icon name="inbox" /> Invitations
-      {#if pendingInvitations}<span class="count" aria-label={pendingInvitations + ' pending'}>{pendingInvitations}</span>{/if}
+      {#if pendingInvitations}<span class="count" aria-label={pendingInvitations + (moreInvitations ? ' or more' : '') + ' pending'}>{pendingInvitations}{moreInvitations ? '+' : ''}</span>{/if}
     </Button>
     <Button variant="tertiary" disabled={preferenceBusy} onclick={() => openSchedule(true)}>
       <Icon name="meeting" /> Find a meeting time
@@ -667,8 +716,23 @@
             {#if !calendar.readOnly && (calendar.access === 'owner' || calendar.access === 'manager')}
               <Button variant="tertiary" aria-label={'Share ' + calendar.name} onclick={() => { calendarOptions = false; sharingCalendar = calendar; sharingOpen = true }}>Share</Button>
             {/if}
+            {#if calendar.access !== 'owner'}
+              <Button variant="tertiary" disabled={leaving} aria-label={'Remove ' + calendar.name + ' from my calendars'}
+                onclick={() => leaveOut(calendar.id, true)}>Remove</Button>
+            {/if}
           </div>
         {/each}
+        {#if leaveError}<p role="alert">{leaveError}</p>{/if}
+        {#if leftOut.length}
+          <h2>Removed shared calendars</h2>
+          {#each leftOut as calendar (calendar.id)}
+            <div class="calendar-entry">
+              <span>{calendar.name}</span>
+              <Button variant="tertiary" disabled={leaving} aria-label={'Show ' + calendar.name + ' again'}
+                onclick={() => leaveOut(calendar.id, false)}>Show again</Button>
+            </div>
+          {/each}
+        {/if}
       </div>
 {/snippet}
 
@@ -716,6 +780,13 @@
       <div class="mobile-create">{@render newEvent()}</div>
     </header>
     {#if error}<div role="alert" class="fp-status error" data-kind="error">{error} <Button onclick={() => revision++}>Reload</Button></div>{/if}
+    {#if missingDays.length}<p role="alert" class="fp-status" data-kind="error">
+      Events that are too large to show together are missing on {missingDays.join(', ')}. Search for an event to see it.
+    </p>{/if}
+    {#if reminderGaps.length}<p role="status" class="fp-status">
+      Reminders do not appear for {reminderGaps.join(', ')}: those days have too many events to read together.
+    </p>{/if}
+    <OmittedCalendars {omitted} />
     {#if reservationError}<div role="alert" class="fp-status" data-kind="error">
       Reservations could not be loaded. <Button onclick={() => revision++}>Reload reservations</Button>
     </div>{/if}

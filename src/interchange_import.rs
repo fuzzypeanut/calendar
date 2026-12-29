@@ -465,8 +465,59 @@ impl<'a> FileZones<'a> {
     }
 }
 
+/// How many lines and parameter values a file has, and how many of the values are on the line that has the most.
+///
+/// This follows the parser: it unfolds and trims lines in the same way, ends a name at the first `;` or `:`, a key only
+/// at `=`, and a value at `,`, `;` or `:` unless it is quoted. It never counts less than the parser would store.
+fn density(input: &str) -> (usize, usize) {
+    enum At {
+        Name,
+        Key { empty: bool },
+        Value { empty: bool },
+        Quoted,
+        Text,
+    }
+    // One more than there are lines, because the first line may look like the continuation of another.
+    let (mut items, mut values, mut most, mut at) = (1, 0, 0, At::Name);
+    for line in input.lines().filter(|line| !line.is_empty()) {
+        let line = if let Some(folded) = line.strip_prefix([' ', '\t']) {
+            folded.trim_end()
+        } else {
+            items += 1;
+            (values, at) = (0, At::Name);
+            line.trim()
+        };
+        for byte in line.bytes() {
+            at = match (at, byte) {
+                (At::Text, _) | (At::Name | At::Value { .. }, b':') => At::Text,
+                (At::Name | At::Value { .. }, b';') | (At::Key { empty: true }, b';') => At::Key { empty: true },
+                (At::Key { empty: false }, b'=') | (At::Value { .. }, b',') => {
+                    items += 1;
+                    values += 1;
+                    At::Value { empty: true }
+                }
+                (At::Key { .. }, _) => At::Key { empty: false },
+                (At::Value { empty: true }, b'"') => At::Quoted,
+                (At::Quoted, b'"') | (At::Value { .. }, _) => At::Value { empty: false },
+                (state, _) => state,
+            };
+        }
+        most = most.max(values);
+    }
+    (items, most)
+}
+
+/// The parser needs up to 250 bytes for each line and parameter, even for a line of three bytes. So a file with too many
+/// of them for its length is refused before the parser runs. The compact sample file in the tests has 16 bytes for
+/// each; 12 are required, beyond a few hundred that are free. One line may have 100 parameters, because the parser looks
+/// through the rest of the line for each of them.
+fn crowded(input: &str) -> bool {
+    let (items, most) = density(input);
+    items > 500 + input.len() / 12 || most > 100
+}
+
 pub(crate) fn parse(input: &str, source: Source) -> Result<Vec<Imported>, Fault> {
-    if input.len() > 240 * 1024 || input.contains('\0') {
+    if input.len() > 240 * 1024 || input.contains('\0') || crowded(input) {
         return Err(INVALID);
     }
     let mut calendar = ical::IcalParser::new(std::io::Cursor::new(
@@ -592,8 +643,9 @@ use crate::{
     event::Bounds,
     routes::{REPLAY, STALE, checked_bounds, request_id},
     sharing::{self, Access},
+    storage::Holdings,
 };
-use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use axum::{Json, body::Body, extract::State, http::{HeaderMap, header}};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, postgres::types::PgRange, types::Json as DbJson};
@@ -676,10 +728,14 @@ pub(crate) async fn matching(
 pub(crate) async fn preview(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    body: Result<Json<Preview>, axum::extract::rejection::JsonRejection>,
+    body: Body,
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
-    let Json(payload) = body.map_err(|_| INVALID)?;
+    if !headers.get(header::CONTENT_TYPE).is_some_and(|value| value.as_bytes().starts_with(b"application/json")) {
+        return Err(INVALID);
+    }
+    let (bytes, _slot) = app.capacity.receive(who.sub, &headers, body).await?;
+    let payload: Preview = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     let events = parse(&payload.ics, Source::File)?;
     let mut db = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -714,10 +770,11 @@ pub(crate) fn stored_bounds(details: &Details) -> Result<StoredBounds, Fault> {
 pub(crate) async fn commit(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    bytes: Bytes,
+    body: Body,
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
     let key = request_id(&headers)?;
+    let (bytes, _slot) = app.capacity.receive(who.sub, &headers, body).await?;
     let digest = Sha256::digest(&bytes);
     let payload: Commit = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     let events = parse(&payload.ics, Source::File)?;
@@ -754,6 +811,7 @@ pub(crate) async fn commit(
             Err(REPLAY)
         };
     }
+    let held = Holdings::read(&mut tx, &who.organization_id, who.sub, payload.calendar_id).await?;
     let mut applied = 0_i32;
     for mut event in events {
         let decision = payload.decisions.get(&event.uid).ok_or(INVALID)?;
@@ -781,6 +839,8 @@ pub(crate) async fn commit(
         "INSERT INTO calendar_ical_import_requests (organization_id,owner_id,request_id,digest,applied)
          VALUES ($1,$2,$3,$4,$5)",
     ).bind(&who.organization_id).bind(who.sub).bind(key).bind(&digest[..]).bind(applied).execute(&mut *tx).await?;
+    // All or nothing, by what the import really stored.
+    held.check(&mut tx, &who.organization_id, who.sub, payload.calendar_id).await?;
     tx.commit().await?;
     Ok(Json(json!({"applied":applied})))
 }
@@ -810,26 +870,25 @@ pub(crate) async fn store_event(
     if affected.rows_affected() != 1 {
         return Err(STALE);
     }
-    let private_exceptions: Vec<(NaiveDate, DbJson<crate::event::Visibility>)> =
-        sqlx::query_as(
-            "SELECT occurrence_date, details->'visibility' FROM calendar_event_overrides
-         WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3
-         AND details->'visibility'->>'kind' IN ('private','custom')",
-        )
-        .bind(&who.organization_id)
-        .bind(owner)
-        .bind(id)
-        .fetch_all(&mut *db)
-        .await?;
-    let private_exceptions: BTreeMap<_, _> = private_exceptions.into_iter().collect();
-    sqlx::query("DELETE FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3")
-        .bind(&who.organization_id).bind(owner).bind(id).execute(&mut *db).await?;
+    // The occurrences that the file still names keep their row until its privacy has been read.
+    let dates: Vec<NaiveDate> = event.exceptions.keys().copied().collect();
+    sqlx::query(
+        "DELETE FROM calendar_event_overrides
+         WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND occurrence_date <> ALL($4)",
+    ).bind(&who.organization_id).bind(owner).bind(id).bind(&dates).execute(&mut *db).await?;
     for (date, mut details) in event.exceptions {
         if let Some(details) = &mut details {
             details.calendar_id = calendar;
             details.repeat = None;
-            if let Some(privacy) = private_exceptions.get(&date) {
-                details.visibility = privacy.0.clone();
+            let privacy: Option<DbJson<crate::event::Visibility>> = if operation == "create" { None } else {
+                sqlx::query_scalar(
+                    "SELECT details->'visibility' FROM calendar_event_overrides
+                     WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND occurrence_date=$4
+                     AND details->'visibility'->>'kind' IN ('private','custom')",
+                ).bind(&who.organization_id).bind(owner).bind(id).bind(date).fetch_optional(&mut *db).await?
+            };
+            if let Some(privacy) = privacy {
+                details.visibility = privacy.0;
             } else if operation == "update"
                 && !matches!(event.details.visibility, crate::event::Visibility::Default)
             {
@@ -843,7 +902,9 @@ pub(crate) async fn store_event(
             .unwrap_or_default();
         sqlx::query(
             "INSERT INTO calendar_event_overrides (organization_id,owner_id,event_id,occurrence_date,details,timed,all_day)
-             VALUES ($1,$2,$3,$4,$5,$6,$7)",
+             VALUES ($1,$2,$3,$4,$5,$6,$7)
+             ON CONFLICT (organization_id,owner_id,event_id,occurrence_date)
+             DO UPDATE SET details=EXCLUDED.details,timed=EXCLUDED.timed,all_day=EXCLUDED.all_day",
         ).bind(&who.organization_id).bind(owner).bind(id).bind(date).bind(details.map(DbJson))
             .bind(timed).bind(all_day).execute(&mut *db).await?;
     }
@@ -872,6 +933,89 @@ mod tests {
         format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{zones}BEGIN:VEVENT\r\nUID:zone-test\r\nSUMMARY:Eastern Standard Time\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         )
+    }
+
+    fn with_lines(lines: &str) -> String {
+        calendar(&format!("DTSTART;VALUE=DATE:20260302\r\nDTEND;VALUE=DATE:20260303\r\n{lines}"), "")
+    }
+
+    #[test]
+    fn a_file_with_hardly_any_text_is_refused_before_the_parser_runs() {
+        for size in [64 * 1024, 240 * 1024] {
+            let room = size - 400;
+            for (name, lines) in [
+                ("lines", "A:\n".repeat(room / 3)),
+                ("one line of parameters", format!("A{}:", ";A=".repeat(room / 3))),
+                ("lines with a parameter", "A;A=:\n".repeat(room / 6)),
+                ("lines with parameters", format!("A{}:\n", ";A=".repeat(20)).repeat(room / 63)),
+                ("lists in parameters", format!("A;A={}:\n", "x,".repeat(9)).repeat(room / 24)),
+                ("folded parameters", format!("A{}:", ";A\n =".repeat(room / 5))),
+            ] {
+                let input = with_lines(&lines);
+                assert!(input.len() <= size);
+                for source in [Source::File, Source::CalDav, Source::Subscription] {
+                    let (refused, peak) = crate::allocations::peak(|| parse(&input, source).is_err());
+                    assert!(refused && peak < 1024, "{name}: {peak} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_most_crowded_file_that_is_accepted_needs_little_memory() {
+        for (size, limit) in [(64 * 1024, 2 * 1024 * 1024), (240 * 1024, 6 * 1024 * 1024)] {
+            let room = size - 400;
+            for (name, lines) in [
+                ("lines", "A:xxxxxxxxx\n".repeat(room / 12)),
+                ("lines with a parameter", "A;A=:xxxxxxxxxxxxxxxxxx\n".repeat(room / 24)),
+                ("lines with parameters", format!("A{}:xxxxxxxxx\n", ";A=xxxxxxxxx".repeat(100)).repeat(room / 1212)),
+                ("lists in parameters", format!("A;A=x{}:xxxxxx\n", ",xxxxxxxxxxxxx".repeat(9)).repeat(room / 139)),
+                ("alarms", "BEGIN:VALARM\nEND:VALARM\n".repeat(room / 24)),
+            ] {
+                let input = with_lines(&lines);
+                let (accepted, peak) = crate::allocations::peak(|| parse(&input, Source::CalDav).is_ok());
+                assert!(accepted && peak < limit, "{name}: {accepted}, {peak} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_file_from_a_calendar_program_is_accepted() {
+        let events: String = (0..380).map(|number| format!(
+            "BEGIN:VEVENT\nUID:{number}@example.test\nDTSTART:20260302T090000Z\nDTEND:20260302T100000Z\nDTSTAMP:20260301T090000Z\n\
+             SEQUENCE:0\nSTATUS:CONFIRMED\nTRANSP:OPAQUE\nCLASS:PUBLIC\nPRIORITY:5\nLOCATION:\nDESCRIPTION:\nSUMMARY:Call\n\
+             ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE;CN=Kim;X-NUM-GUESTS=0:mailto:kim@example.test\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT5M\nDESCRIPTION:Call\nEND:VALARM\nEND:VEVENT\n")).collect();
+        let input = format!("BEGIN:VCALENDAR\nVERSION:2.0\n{events}END:VCALENDAR\n");
+        assert!(input.len() > 140 * 1024 && !crowded(&input));
+        assert!(parse(&input, Source::Subscription).is_ok());
+        // A long web page as the description has its semicolons after the colon.
+        let page = with_lines(&format!("X-ALT-DESC;FMTTYPE=text/html:{}", "&nbsp;".repeat(30_000)));
+        assert!(parse(&page, Source::CalDav).is_ok());
+    }
+
+    #[test]
+    fn the_count_before_the_parser_is_never_lower_than_what_the_parser_stores() {
+        let mut state = 1_u64;
+        let mut next = |bound: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        let parts = ["A", ";", ";", ":", "=", "=", ",", "\"", "\"", " ", "\t", "\n", "\r\n", "\n ", "\n\t", "\u{a0}", ";A=", "B"];
+        let mut compared = 0;
+        for _ in 0..200_000 {
+            let input: String = (0..1 + next(24)).map(|_| parts[next(parts.len())]).collect();
+            let (items, most) = density(&input);
+            let mut stored = 0;
+            for property in ical::PropertyParser::from_reader(std::io::Cursor::new(input.as_bytes())).map_while(Result::ok) {
+                let values: usize = property.params.iter().flatten().map(|(_, values)| values.len()).sum();
+                assert!(values <= most, "{input:?}");
+                stored += 1 + values;
+                compared += values;
+            }
+            assert!(stored <= items, "{input:?}: {stored} stored, {items} counted");
+        }
+        assert!(compared > 10_000, "{compared}");
     }
 
     #[test]
@@ -917,6 +1061,18 @@ mod tests {
             "FREQ=WEEKLY;BYDAY=WE;BYSETPOS=3",
         ] {
             assert!(repeat(rule, start, None).is_err(), "{rule}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_weekday_in_an_embedded_timezone_is_refused() {
+        let zone = |day: &str| format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Eastern Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:20071104T020000\r\nRRULE:FREQ=YEARLY;BYDAY={day};BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20070311T020000\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+        );
+        let fields = "DTSTART;TZID=Eastern Standard Time:20260302T090000\r\nDTEND;TZID=Eastern Standard Time:20260302T100000";
+        assert!(parse(&calendar(fields, &zone("1SU")), Source::File).is_ok());
+        for day in ["1é", "éU", "1Sé", "é"] {
+            assert!(parse(&calendar(fields, &zone(day)), Source::File).is_err(), "{day}");
         }
     }
 

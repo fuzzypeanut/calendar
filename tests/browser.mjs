@@ -17,6 +17,7 @@ const receivedIcs = ['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VEVENT','UID:'+recei
   'SUMMARY:Received fixture','DTSTART;VALUE=DATE:20261208','DTEND;VALUE=DATE:20261209','END:VEVENT','END:VCALENDAR',''].join('\r\n')
 const responses = []
 const retries = []
+const exported = []
 const server = createServer(async (request, response) => {
   if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.mail/scheduling/')) {
     const path = request.url.split('/scheduling/')[1]
@@ -51,6 +52,14 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({
       items:[{name:'Frank Fixture',email:'frank@example.test'}]
     }))
+    return
+  }
+  if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.calendar/export?')) {
+    const query = new URL(request.url, 'http://fixture').searchParams
+    assert.equal(query.get('parts'), 'true')
+    exported.push(query.get('after'))
+    response.writeHead(200, {'Content-Type':'text/calendar; charset=utf-8'}).end('BEGIN:VCALENDAR\r\nVERSION:2.0\r\n'
+      + (query.get('after') ? '' : 'X-FUZZYPEANUT-NEXT:' + mailOperation + '\r\n') + 'END:VCALENDAR\r\n')
     return
   }
   if (request.url === '/main.js') {
@@ -95,6 +104,13 @@ const server = createServer(async (request, response) => {
           if (path === '/admin/resources' && !options?.method) return [...resources.values()]
           if (path.startsWith('/resources/availability?')) return []
           if (path.startsWith('/bookings?')) return [...reservations.values()]
+          if (path === '/shares/hidden') {
+            const {calendarId, hidden} = JSON.parse(options.body)
+            const {hidden: _, ...calendar} = calendars.get(calendarId)
+            calendars.set(calendarId, hidden ? {...calendar, hidden} : calendar)
+            window.omittedCalendars = (window.omittedCalendars ?? []).filter(item => item.calendarId !== calendarId)
+            return {calendarId, hidden}
+          }
           if (path === '/calendars') {
             if (!options?.method) return [...calendars.values()]
             const calendar = JSON.parse(options.body)
@@ -118,14 +134,36 @@ const server = createServer(async (request, response) => {
             window.importedInvitation = JSON.parse(options.body)
             return {applied:1}
           }
-          if (path.startsWith('/availability?')) return []
-          if (path === '/invitations') return []
+          const omissions = {omitted: window.omittedCalendars ?? [], moreOmitted: false}
+          if (path.startsWith('/availability?')) return {items: [], ...omissions}
+          if (path === '/invitations') return (window.invitations ?? []).slice(0, 100)
+          if (path.startsWith('/invitations?after=')) {
+            const after = decodeURIComponent(path.split('=')[1]).split('/')[1]
+            return window.invitations.slice(window.invitations.findIndex(item => item.eventId === after) + 1)
+          }
           if (path.startsWith('/invitations?')) return {responses:{},emailDelivery:'unavailable'}
           if (path.startsWith('/mail-scheduling?')) return {
             operations:[{operationId:'${mailOperation}',accountId:'${mailAccount}',method:'REQUEST',recipients:['someone@example.test'],
               calendar:'VCALENDAR\\r\\nSEQUENCE:1\\r\\nEND:VCALENDAR'}],
             organizer:{accountId:'${mailAccount}',cancelled:false},responses:[]
           }
+          if (path.startsWith('/events?') && window.crowdedDay) {
+            const query = new URLSearchParams(path.slice(8))
+            const first = query.get('startDate'), last = query.get('endDate')
+            const length = (Date.parse(last) - Date.parse(first)) / 86400000
+            if (length > 3 || (first <= window.crowdedDay && last > window.crowdedDay)) throw Error('ANSWER_TOO_LARGE')
+            // An all-day series of which only the busy times are shared: every occurrence has the same id and no start.
+            const busy = Array.from({length:15}, (_, index) => {
+              const day = offset => new Date(Date.parse(window.crowdedDay) + (index - 7 + offset) * 86400000).toISOString().slice(0, 10)
+              return {id:'limited-series', revision:1, start:null, end:null, editable:false,
+                details:{title:'Limited holiday', description:'', location:'', when:{kind:'allDay', start:day(0), end:day(1)}}}
+            })
+            return {omitted:[], moreOmitted:false, items: [...entries.values(), ...busy].filter(event => {
+              const day = event.details.when.start.slice(0, 10)
+              return day >= first && day < last
+            })}
+          }
+          if (path.includes('omitted=true')) return {items: [...entries.values()], ...omissions}
           if (!options?.method) return [...entries.values()]
           if (!options.headers['Idempotency-Key']) throw Error('Missing request ID')
           const change = JSON.parse(options.body)
@@ -162,6 +200,7 @@ const server = createServer(async (request, response) => {
         }
       })
       window.readLastWrite = () => lastWrite
+      window.receiveCalendar = calendar => calendars.set(calendar.id, calendar)
     </script>`)
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -488,6 +527,116 @@ try {
     assert.equal(await upgrade.evaluate(() => localStorage.getItem('fp.calendar.schedule.test.upgraded') !== null), locked)
     await upgrade.close()
   }
+  const crowded = await browser.newPage({ timezoneId: 'UTC' })
+  crowded.setDefaultTimeout(8000)
+  crowded.on('pageerror', error => failures.push(error.message))
+  const crowdedDay = new Date().toISOString().slice(0, 10)
+  await crowded.addInitScript(day => { window.crowdedDay = day }, crowdedDay)
+  await crowded.goto('http://127.0.0.1:' + server.address().port)
+  const missing = crowded.getByText(/Events that are too large to show together/)
+  await missing.waitFor()
+  // Only the crowded day is named. The other days were read in parts.
+  assert.deepEqual((await missing.textContent()).match(/\d{4}-\d{2}-\d{2}/g), [crowdedDay])
+  // Every other day of the week shows its occurrence, although the week was read in several parts.
+  assert.equal(await crowded.getByRole('button', {name:/Limited holiday/}).count(), 6)
+  await crowded.getByText(/Reminders do not appear for/).waitFor()
+  const downloads = []
+  crowded.on('download', download => downloads.push(download.suggestedFilename()))
+  await crowded.getByLabel('Calendar settings',{exact:true}).press('Enter')
+  await crowded.getByRole('button',{name:'Export calendar',exact:true}).click()
+  const exportDialog = crowded.getByRole('dialog',{name:'Export calendar'})
+  await exportDialog.getByRole('button',{name:'Download ICS'}).click()
+  await exportDialog.waitFor({state:'hidden'})
+  assert.deepEqual(exported, [null, mailOperation])
+  assert.deepEqual(downloads, ['calendar-1-of-2.ics', 'calendar-2-of-2.ics'])
+  await crowded.close()
+  console.log('Calendar Chromium fixture passed reading a crowded range in parts and exporting in several files.')
+  // A crowded shared calendar is named, and the member can remove it and take it back.
+  const shared = await browser.newPage({ timezoneId: 'UTC', viewport: { width: 1280, height: 900 } })
+  shared.setDefaultTimeout(8000)
+  shared.on('pageerror', error => failures.push(error.message))
+  await shared.goto('http://127.0.0.1:' + server.address().port)
+  await shared.evaluate(() => {
+    const id = '6d7f4fe5-1c0f-4b4e-9b5c-0f3f0a2c9d11'
+    window.receiveCalendar({id, name:'Crowded team', color:'#23716c', access:'availability'})
+    window.omittedCalendars = [{calendarId:id, name:'Crowded team', reason:'events'}]
+    window.invitations = Array.from({length:130}, (_, index) => ({eventId:'event-' + index, eventRevision:1,
+      title:'Invitation ' + index, date:'2026-12-08', role:'required', response:'awaitingResponse'}))
+  })
+  await shared.getByRole('button', {name:'New calendar', exact:true}).click()
+  await shared.getByLabel('Calendar name').fill('Refresh')
+  await shared.getByRole('button', {name:'Save', exact:true}).click()
+  await shared.getByLabel('View', {exact:true}).selectOption('month')
+  const notice = shared.getByRole('status').filter({hasText:'Crowded team'})
+  await notice.waitFor()
+  await shared.getByRole('button', {name:'Remove Crowded team from my calendars'}).click()
+  await notice.waitFor({state:'detached'})
+  await shared.getByRole('button', {name:'Show Crowded team again'}).click()
+  await shared.getByRole('button', {name:'Remove Crowded team from my calendars'}).waitFor()
+  await shared.getByRole('button', {name:/Invitations/}).click()
+  const inbox = shared.getByRole('dialog', {name:'Invitations'})
+  await inbox.getByRole('heading', {name:'Invitation 99', exact:true}).waitFor()
+  assert.equal(await inbox.getByRole('heading', {name:/^Invitation \d/}).count(), 100)
+  await inbox.getByRole('button', {name:'Show more invitations'}).click()
+  await inbox.getByRole('heading', {name:'Invitation 129', exact:true}).waitFor()
+  assert.equal(await inbox.getByRole('button', {name:'Show more invitations'}).count(), 0)
+  await shared.close()
+  console.log('Calendar Chromium fixture passed a named crowded calendar, removing and restoring it, and further invitations.')
+  // What other people write is shown as text. Nothing in it becomes part of the page.
+  const markup = '<img src="x" onerror="window.injected=1"><script>window.injected=1</script>'
+  const control = await browser.newPage()
+  await control.setContent(markup)
+  await control.waitForFunction(() => window.injected === 1)
+  await control.close()
+  const onlyText = async (tab, place) => assert.deepEqual(await tab.evaluate(() => [window.injected ?? null,
+    document.querySelectorAll('img[src="x"]').length, [...document.scripts].filter(script => script.text === 'window.injected=1').length]),
+    [null, 0, 0], place + ' made elements of the text')
+  const strange = await browser.newPage({ timezoneId: 'UTC', viewport: { width: 1280, height: 900 } })
+  strange.setDefaultTimeout(8000)
+  strange.on('pageerror', error => failures.push(error.message))
+  await strange.goto('http://127.0.0.1:' + server.address().port)
+  await strange.evaluate(text => {
+    window.omittedCalendars = [{calendarId:'6d7f4fe5-1c0f-4b4e-9b5c-0f3f0a2c9d11', name:text, reason:'events'}]
+    window.invitations = [{eventId:'event-1', eventRevision:1, title:text, date:'2026-12-08', role:'required', response:'awaitingResponse'}]
+  }, markup)
+  await strange.getByRole('button', {name:'New calendar', exact:true}).click()
+  await strange.getByLabel('Calendar name').fill(markup)
+  await strange.getByRole('button', {name:'Save', exact:true}).click()
+  await strange.getByRole('checkbox', {name:markup}).waitFor()
+  await onlyText(strange, 'the list of calendars')
+  await strange.getByRole('button', {name:'New event', exact:true}).click()
+  await strange.getByLabel('Title').fill(markup)
+  await strange.getByRole('button', {name:'More options'}).click()
+  await strange.getByLabel('Location').fill(markup)
+  await strange.getByLabel('Description').fill(markup)
+  await strange.getByRole('button', {name:'Save', exact:true}).click()
+  const strangeEvent = strange.getByRole('button').filter({hasText:markup}).first()
+  for (const view of ['day', 'month', 'agenda', 'week']) {
+    await strange.getByLabel('View', {exact:true}).selectOption(view)
+    await strangeEvent.waitFor()
+    await strange.getByRole('status').filter({hasText:markup}).waitFor()
+    await onlyText(strange, 'the view ' + view)
+  }
+  await strangeEvent.press('Enter')
+  assert.equal(await strange.getByLabel('Description').inputValue(), markup)
+  await onlyText(strange, 'the event')
+  await strange.getByRole('button', {name:'Cancel', exact:true}).click()
+  await strange.getByRole('button', {name:/Invitations/}).click()
+  const strangeInbox = strange.getByRole('dialog', {name:'Invitations'})
+  await strangeInbox.getByRole('heading', {name:markup, exact:true}).waitFor()
+  await onlyText(strange, 'the invitations')
+  await strange.keyboard.press('Escape')
+  await strangeInbox.waitFor({state:'hidden'})
+  await strange.getByLabel('Calendar settings', {exact:true}).press('Enter')
+  await strange.getByRole('button', {name:'Import calendar', exact:true}).click()
+  const strangeImport = strange.getByRole('dialog', {name:'Import calendar'})
+  await strangeImport.getByLabel('ICS file').setInputFiles({name:'strange.ics', mimeType:'text/calendar',
+    buffer:Buffer.from(receivedIcs.replace('VERSION:2.0', 'VERSION:2.0\r\nX-WR-CALNAME:' + markup))})
+  await strangeImport.getByRole('button', {name:'Preview import'}).click()
+  await strangeImport.locator('bdi').filter({hasText:markup}).waitFor()
+  await onlyText(strange, 'the preview of an import')
+  await strange.close()
+  console.log('Calendar Chromium fixture passed markup in calendar names, events, invitations and an imported file: it stays text.')
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
 } finally {

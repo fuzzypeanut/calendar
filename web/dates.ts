@@ -1,5 +1,7 @@
 export type Access = 'availability' | 'limited' | 'full' | 'editor' | 'manager' | 'owner'
-export type Calendar = { id: string; name: string; color: string; access: Access; readOnly?: boolean }
+export type Calendar = { id: string; name: string; color: string; access: Access; readOnly?: boolean; hidden?: boolean }
+// Shared calendars that an answer leaves out: too many events in the range, or more shares than are read at a time.
+export type Omissions = { omitted: { calendarId: string; name: string; reason: 'events' | 'shares' }[]; moreOmitted: boolean }
 export type Visibility = { kind: 'default' } | { kind: 'private' } | { kind: 'custom'; actors: string[] }
 export type View = 'day' | 'week' | 'month' | 'agenda'
 export type Fold = 'earlier' | 'later'

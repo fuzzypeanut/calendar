@@ -7,7 +7,7 @@ use ring::signature::Ed25519KeyPair;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgPool;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -53,7 +53,7 @@ impl Delivery {
         })
     }
 
-    pub(crate) async fn run(self, db: PgPool) {
+    pub(crate) async fn run(self: Arc<Self>, db: PgPool) {
         loop {
             match self.deliver_batch(&db).await {
                 Ok(16) => continue,
@@ -70,13 +70,21 @@ impl Delivery {
         let changes: Vec<Change> = sqlx::query_as(
             "SELECT audit_id, owner_id, request_id, event_id, operation, resource_kind, changed_at
              FROM calendar_event_changes WHERE organization_id = $1 AND audit_delivered_at IS NULL
-             ORDER BY changed_at, audit_id LIMIT 16",
+             AND (audit_refused_at IS NULL OR audit_refused_at < now() - interval '1 hour')
+             ORDER BY audit_refused_at NULLS FIRST, changed_at, audit_id LIMIT 16",
         )
         .bind(&self.organization)
         .fetch_all(db)
         .await?;
         for change in &changes {
-            self.send(change).await?;
+            if let Some(status) = self.send(change).await? {
+                // The records after it must not wait. It is kept, and tried again in an hour.
+                eprintln!("Calendar audit record {} was refused with HTTP {status}", change.audit_id);
+                sqlx::query("UPDATE calendar_event_changes SET audit_refused_at = now()
+                             WHERE organization_id = $1 AND audit_id = $2 AND audit_delivered_at IS NULL")
+                    .bind(&self.organization).bind(change.audit_id).execute(db).await?;
+                continue;
+            }
             sqlx::query("UPDATE calendar_event_changes SET audit_delivered_at = now()
                          WHERE organization_id = $1 AND audit_id = $2 AND audit_delivered_at IS NULL")
                 .bind(&self.organization).bind(change.audit_id).execute(db).await?;
@@ -84,7 +92,9 @@ impl Delivery {
         Ok(changes.len())
     }
 
-    async fn send(&self, change: &Change) -> Result<()> {
+    /// Deliver one record. Some(status) means that Audit refused this record; an error means that nothing can be
+    /// delivered now, for example because Audit is away or does not accept Calendar's proof.
+    async fn send(&self, change: &Change) -> Result<Option<u16>> {
         let action = format!(
             "org.fuzzypeanut.calendar.{}.{}",
             change.resource_kind, change.operation
@@ -110,7 +120,7 @@ impl Delivery {
             "action": action, "outcome": "success", "target": change.event_id,
             "occurredAt": change.changed_at, "requestId": change.request_id
         });
-        self.client
+        let answer = self.client
             .request::<Value>(
                 Method::POST,
                 "/api/v1/audit/records",
@@ -118,13 +128,12 @@ impl Delivery {
                 Some(&event),
                 None,
             )
-            .await
-            .map_err(|error| match error {
-                fuzzypeanut_sdk::Error::Api { status, .. } => {
-                    anyhow!("platform Audit returned HTTP {status}")
-                }
-                _ => anyhow!("platform Audit request failed"),
-            })?;
-        Ok(())
+            .await;
+        match answer {
+            Ok(_) => Ok(None),
+            Err(fuzzypeanut_sdk::Error::Api { status: status @ (400 | 409 | 413 | 422), .. }) => Ok(Some(status)),
+            Err(fuzzypeanut_sdk::Error::Api { status, .. }) => Err(anyhow!("platform Audit returned HTTP {status}")),
+            Err(_) => Err(anyhow!("platform Audit request failed")),
+        }
     }
 }

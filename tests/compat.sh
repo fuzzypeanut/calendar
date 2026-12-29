@@ -105,13 +105,16 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     step "Storage: migrations, scoped range overlap and exclusive all-day ends in PostgreSQL"
     bash tests/run-storage.sh
 
+    step "Purge of one organization's retained data"
+    bash tests/purge.sh
+
     step "Signed manifest against the platform's schema and the Contacts lookup contract"
     FP_TEST_DIST="$work/dist" bash tests/manifest.sh
 
     step "Service suite against Authorization, Audit and the PostgreSQL deployment at $commit"
     CALENDAR_IMAGE="$tag-calendar" CALENDAR_AUTHORIZATION_IMAGE="$tag-authorization" CALENDAR_AUDIT_IMAGE="$tag-audit" \
         CALENDAR_INCREMENT_TWO=1 CALENDAR_GROUP_TEST=1 CALENDAR_INCREMENT_THREE=1 CALENDAR_MAIL_TEST=1 \
-        CALENDAR_INTERCHANGE_TEST=1 CALENDAR_SUBSCRIPTION_TEST=1 CALENDAR_DAV_TEST=1 \
+        CALENDAR_INTERCHANGE_TEST=1 CALENDAR_SUBSCRIPTION_TEST=1 CALENDAR_DAV_TEST=1 CALENDAR_LIMIT_TEST=1 \
         bash tests/run-service.sh
 fi
 

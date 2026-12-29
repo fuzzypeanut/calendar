@@ -4,7 +4,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{OriginalUri, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use quick_xml::{Reader, events::Event as Xml};
@@ -15,13 +15,16 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
-    App, Claims, DENIED, Fault, INVALID, actor, authenticate, interchange,
+    App, Claims, DENIED, Fault, INVALID, actor, authenticate,
+    capacity::{self, TOO_LARGE},
+    interchange,
     sharing::{self, Access},
+    storage::Holdings,
 };
 
 const ROOT: &str = "/dav/caldav/";
 const PRIVATE: &str = "/api/v1/plugins/org.fuzzypeanut.calendar/dav";
-const LIMIT: usize = 4 * 1024 * 1024;
+const INSUFFICIENT: &str = "HTTP/1.1 507 Insufficient Storage";
 const NOT_FOUND: Fault = Fault(
     StatusCode::NOT_FOUND,
     "CALDAV_NOT_FOUND",
@@ -310,20 +313,20 @@ fn adds_scheduling(event: &crate::interchange_import::Imported) -> bool {
 }
 
 async fn write(
-    app: &App, who: &Claims, key: &str, name: &str, method: Method, headers: HeaderMap, body: Bytes,
+    app: &App, who: &Claims, key: &str, name: &str, method: &Method, headers: &HeaderMap, body: &Bytes, limit: usize,
 ) -> Result<Response, Fault> {
     use crate::{interchange_import as import, routes::{REVISION_REQUIRED, STALE}};
     let stem = name.strip_suffix(".ics").ok_or(INVALID)?;
     if stem.is_empty() || stem.len() > 180 || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b)) {
         return Err(INVALID);
     }
-    let if_match = conditional(&headers,header::IF_MATCH)?;
-    let if_none = conditional(&headers,header::IF_NONE_MATCH)?;
+    let if_match = conditional(headers,header::IF_MATCH)?;
+    let if_none = conditional(headers,header::IF_NONE_MATCH)?;
     if if_match.is_none() && if_none.is_none() { return Err(REVISION_REQUIRED); }
     if if_match.is_some() && if_none.is_some() { return Err(INVALID); }
 
-    let event = if method == Method::PUT {
-        let mut events = import::parse(std::str::from_utf8(&body).map_err(|_| INVALID)?,import::Source::CalDav)?;
+    let event = if *method == Method::PUT {
+        let mut events = import::parse(std::str::from_utf8(body).map_err(|_| INVALID)?,import::Source::CalDav)?;
         if events.len() != 1 { return Err(INVALID); }
         events.pop()
     } else {
@@ -354,22 +357,42 @@ async fn write(
     ).bind(&who.organization_id).bind(owner).bind(calendar.id).bind(name).bind(native_id)
         .fetch_optional(&mut *tx).await?;
 
-    let digest = Sha256::digest(&body);
+    let digest = Sha256::digest(body);
+    let held = if event.is_some() {
+        Some(Holdings::read(&mut tx, &who.organization_id, owner, calendar.id).await?)
+    } else {
+        None
+    };
     let code = if let Some(current) = current {
-        let resources=interchange::resources(&mut tx,who,owner,calendar.id,access,None,Some(current.id)).await?;
-        let tag=resources.first().map(|entry|etag(&wire(entry))).ok_or(STALE)?;
+        let mut tag=None;
+        let selection=interchange::Selection { id:Some(current.id), ..Default::default() };
+        interchange::visit_resources(&mut tx,who,owner,calendar.id,access,&selection,limit,|entry| {
+            if entry.oversize { return Err(TOO_LARGE); }
+            tag=Some(etag(&wire(&entry)));
+            Ok(true)
+        }).await?;
+        let tag=tag.ok_or(STALE)?;
         if if_match != Some(tag.as_str()) { return Err(STALE); }
         if shared {
             // Like the browser, editors may not replace or remove scheduling or reminder
             // data, nor content that is private to them, including on exceptions.
-            let overrides: Vec<Option<sqlx::types::Json<crate::event::Details>>> = sqlx::query_scalar(
-                "SELECT details FROM calendar_event_overrides WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3",
-            ).bind(&who.organization_id).bind(owner).bind(current.id).fetch_all(&mut *tx).await?;
             let restricted = |details: &crate::event::Details| {
                 !details.attendees.is_empty() || !details.reminders.is_empty()
                     || details.permitted(who.sub, access) < Access::Editor
             };
-            if restricted(&current.details.0) || overrides.iter().flatten().any(|details| restricted(&details.0)) {
+            if restricted(&current.details.0) {
+                return Err(STALE);
+            }
+            // The same question for the changed occurrences, answered by the database: a series can have thousands of
+            // them. Whatever is not known to be open to the editor counts as restricted.
+            let hidden: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM calendar_event_overrides
+                 WHERE organization_id=$1 AND owner_id=$2 AND event_id=$3 AND details IS NOT NULL
+                 AND (coalesce(details->'attendees','[]')<>'[]' OR coalesce(details->'reminders','[]')<>'[]'
+                      OR (coalesce(details#>>'{visibility,kind}','default')='default'
+                          OR details#>>'{visibility,kind}'='custom' AND details#>'{visibility,actors}' ? $4) IS NOT TRUE))",
+            ).bind(&who.organization_id).bind(owner).bind(current.id).bind(who.sub.to_string()).fetch_one(&mut *tx).await?;
+            if hidden {
                 return Err(STALE);
             }
         }
@@ -417,6 +440,10 @@ async fn write(
         import::store_event(&mut tx,who,owner,calendar.id,event,id,1,Some(name),&digest[..]).await?;
         StatusCode::CREATED
     };
+    if let Some(held) = held {
+        held.check(&mut tx, &who.organization_id, owner, calendar.id).await
+            .map_err(|fault| if fault.0 == StatusCode::CONFLICT { Fault(StatusCode::INSUFFICIENT_STORAGE, fault.1, fault.2) } else { fault })?;
+    }
     tx.commit().await?;
     Ok(code.into_response())
 }
@@ -448,8 +475,24 @@ pub(crate) async fn serve(
     if matches!(method,Method::PUT | Method::DELETE) {
         let ["calendars",key,name]=pieces.as_slice() else { return Err(NOT_FOUND); };
         if !who.device_books.iter().any(|scope| scope==key) { return Err(NOT_FOUND); }
-        return write(&app,&who,key,name,method,headers,body).await;
+        let (response, _slot) = app.capacity.measured(who.sub, |limit| {
+            Box::pin(write(&app,&who,key,name,&method,&headers,&body,limit))
+        }).await?;
+        return Ok(response);
     }
+    let report = request(&body)?;
+    let ((status, headers, text), slot) = app.capacity.measured(who.sub, |limit| {
+        Box::pin(read(&app, &who, &method, suffix, &headers, &report, limit))
+    }).await?;
+    Ok((status, headers, capacity::send(text.into_bytes(), slot)).into_response())
+}
+
+type Answer = (StatusCode, HeaderMap, String);
+
+async fn read(
+    app: &App, who: &Claims, method: &Method, suffix: &str, headers: &HeaderMap, report: &Request, limit: usize,
+) -> Result<Answer, Fault> {
+    let pieces: Vec<_> = suffix.split('/').collect();
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
@@ -462,7 +505,6 @@ pub(crate) async fn serve(
     if !matches!(depth, "0" | "1") && method.as_str() == "PROPFIND" {
         return Err(DENIED);
     }
-    let report = request(&body)?;
     match (method.as_str(), pieces.as_slice()) {
         ("PROPFIND", [""] | ["principal"] | ["calendars"]) if report.root == "propfind" => {
             let location = if suffix.is_empty() {
@@ -484,12 +526,12 @@ pub(crate) async fn serve(
             );
             if suffix == "calendars" && depth == "1" {
                 for key in &who.device_books {
-                    match collection(&app, &mut tx, &who, key).await {
+                    match collection(app, &mut tx, who, key).await {
                         Ok(calendar) => status(
                             &mut result,
                             &format!("{ROOT}calendars/{key}/"),
                             &collection_properties(&calendar.name, calendar.access,
-                                writable(&mut tx, &who, &calendar).await?),
+                                writable(&mut tx, who, &calendar).await?),
                         ),
                         Err(Fault(StatusCode::FORBIDDEN | StatusCode::NOT_FOUND, _, _)) => {}
                         Err(error) => return Err(error),
@@ -501,7 +543,7 @@ pub(crate) async fn serve(
             if !who.device_books.iter().any(|scope| scope == key) {
                 return Err(NOT_FOUND);
             }
-            let calendar = collection(&app, &mut tx, &who, key).await?;
+            let calendar = collection(app, &mut tx, who, key).await?;
             let path = format!("{ROOT}calendars/{key}/");
             let item = pieces.get(2).copied();
             if method.as_str() == "PROPFIND" && item.is_none() {
@@ -509,7 +551,7 @@ pub(crate) async fn serve(
                     &mut result,
                     &path,
                     &collection_properties(&calendar.name, calendar.access,
-                        writable(&mut tx, &who, &calendar).await?),
+                        writable(&mut tx, who, &calendar).await?),
                 );
             }
             if item.is_some() || depth == "1" || method.as_str() == "REPORT" {
@@ -527,72 +569,84 @@ pub(crate) async fn serve(
                     ).bind(&who.organization_id).bind(calendar.owner).bind(calendar.id).bind(name).bind(native)
                         .fetch_optional(&mut *tx).await?.ok_or(NOT_FOUND)?)
                 } else { None };
-                let entries = interchange::resources(
-                    &mut tx,
-                    &who,
-                    calendar.owner,
-                    calendar.id,
-                    calendar.access,
-                    report.range,
-                    resource_id,
+                let multiget = report.root == "calendar-multiget" && item.is_none();
+                let names: Vec<String> = report.hrefs.iter()
+                    .filter_map(|href| href.strip_prefix(&path)).map(str::to_owned).collect();
+                let selection = interchange::Selection {
+                    range: report.range,
+                    id: resource_id,
+                    names: multiget.then_some(names.as_slice()),
+                    ..Default::default()
+                };
+                let mut missing = report.hrefs.clone();
+                let mut single = None;
+                let mut withheld = 0;
+                interchange::visit_resources(
+                    &mut tx, who, calendar.owner, calendar.id, calendar.access, &selection, limit,
+                    |entry| {
+                        let href = format!("{path}{}", entry.name);
+                        missing.retain(|value| value != &href);
+                        let reading = matches!(*method, Method::GET | Method::HEAD);
+                        if entry.oversize && (reading || limit < capacity::LARGE) {
+                            return Err(TOO_LARGE);
+                        }
+                        let content = if entry.oversize { String::new() } else { wire(&entry) };
+                        let tag = etag(&content);
+                        if reading {
+                            single = Some((content, tag));
+                            return Ok(false);
+                        }
+                        let data = method.as_str() == "REPORT" && report.data;
+                        let payload = if data {
+                            format!(
+                                "<C:calendar-data>{}</C:calendar-data>",
+                                xml(&content).replace('\r', "&#13;")
+                            )
+                        } else {
+                            String::new()
+                        };
+                        if entry.oversize || result.len() + payload.len() > limit {
+                            if limit < capacity::LARGE {
+                                return Err(TOO_LARGE);
+                            }
+                            // Name every event that this answer has no room for, so that the device can ask for it.
+                            result.push_str(&format!(
+                                "<response><href>{}</href><status>{INSUFFICIENT}</status></response>", xml(&href)));
+                            withheld += 1;
+                            return Ok(true);
+                        }
+                        status(
+                            &mut result,
+                            &href,
+                            &format!(
+                                "<resourcetype/><getetag>{}</getetag>                        <getcontenttype>text/calendar; charset=utf-8</getcontenttype>                        <getcontentlength>{}</getcontentlength>{payload}",
+                                xml(&tag),
+                                content.len()
+                            ),
+                        );
+                        Ok(true)
+                    },
                 )
                 .await?;
-                let mut missing = report.hrefs.clone();
-                for entry in entries {
-                    let filename = &entry.name;
-                    let href = format!("{path}{filename}");
-                    if item.is_some_and(|requested| requested != filename.as_str())
-                        || (report.root == "calendar-multiget" && !report.hrefs.contains(&href))
-                    {
-                        continue;
-                    }
-                    missing.retain(|value| value != &href);
-                    let content = wire(&entry);
-                    let tag = etag(&content);
-                    if method == Method::GET || method == Method::HEAD {
-                        let current = headers
-                            .get(header::IF_NONE_MATCH)
-                            .is_some_and(|value| value.as_bytes() == tag.as_bytes());
-                        return Ok((
-                            if current {
-                                StatusCode::NOT_MODIFIED
-                            } else {
-                                StatusCode::OK
-                            },
-                            [
-                                (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
-                                (header::ETAG, tag.as_str()),
-                            ],
-                            if current || method == Method::HEAD {
-                                String::new()
-                            } else {
-                                content
-                            },
-                        )
-                            .into_response());
-                    }
-                    let payload = if method.as_str() == "REPORT" && report.data {
-                        format!(
-                            "<C:calendar-data>{}</C:calendar-data>",
-                            xml(&content).replace('\r', "&#13;")
-                        )
-                    } else {
-                        String::new()
-                    };
-                    status(
-                        &mut result,
-                        &href,
-                        &format!(
-                            "<resourcetype/><getetag>{}</getetag>                        <getcontenttype>text/calendar; charset=utf-8</getcontenttype>                        <getcontentlength>{}</getcontentlength>{payload}",
-                            xml(&tag),
-                            content.len()
-                        ),
-                    );
-                    if result.len() > LIMIT {
-                        return Err(crate::routes::RESULT_LIMIT);
-                    }
+                if let Some((content, tag)) = single {
+                    let current = headers
+                        .get(header::IF_NONE_MATCH)
+                        .is_some_and(|value| value.as_bytes() == tag.as_bytes());
+                    let mut fields = HeaderMap::new();
+                    fields.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/calendar; charset=utf-8"));
+                    fields.insert(header::ETAG, HeaderValue::from_str(&tag).map_err(|_| INVALID)?);
+                    return Ok((
+                        if current { StatusCode::NOT_MODIFIED } else { StatusCode::OK },
+                        fields,
+                        if current || *method == Method::HEAD { String::new() } else { content },
+                    ));
                 }
-                if matches!(method, Method::GET | Method::HEAD) {
+                if withheld > 0 && !multiget {
+                    result.push_str(&format!(
+                        "<response><href>{}</href><status>{INSUFFICIENT}</status><error><number-of-matches-within-limits/></error></response>",
+                        xml(&path)));
+                }
+                if matches!(*method, Method::GET | Method::HEAD) {
                     return Err(NOT_FOUND);
                 }
                 for href in missing {
@@ -605,13 +659,8 @@ pub(crate) async fn serve(
         _ => return Err(NOT_FOUND),
     }
     result.push_str("</multistatus>");
-    Ok((
-        StatusCode::MULTI_STATUS,
-        [
-            (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
-            (header::HeaderName::from_static("dav"),"1, calendar-access"),
-        ],
-        result,
-    )
-        .into_response())
+    let mut fields = HeaderMap::new();
+    fields.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/xml; charset=utf-8"));
+    fields.insert(header::HeaderName::from_static("dav"), HeaderValue::from_static("1, calendar-access"));
+    Ok((StatusCode::MULTI_STATUS, fields, result))
 }

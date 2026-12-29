@@ -12,6 +12,7 @@ use fuzzypeanut_sdk::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -324,6 +325,17 @@ async fn settings(app: &App, headers: HeaderMap, level: Level, body: Option<Body
         .bind(row.locked)
         .execute(&mut *tx)
         .await?;
+        // The policy has no identifier, so the record's target is the nil UUID. Its action names the level.
+        let digest = Sha256::digest(serde_json::to_vec(&change.values).map_err(|_| INVALID)?);
+        let claimed = sqlx::query(
+            "INSERT INTO calendar_event_changes
+                 (organization_id,owner_id,request_id,request_digest,event_id,revision,operation,resource_kind)
+             VALUES ($1,$2,$3,$4,$5,$6,'update',$7) ON CONFLICT DO NOTHING",
+        ).bind(org).bind(who.sub).bind(id).bind(&digest[..]).bind(Uuid::nil()).bind(row.revision)
+         .bind(format!("settings.{route}")).execute(&mut *tx).await?.rows_affected();
+        if claimed == 0 {
+            return Ok(conflict("REQUEST_ID_REUSED"));
+        }
     }
     let snapshot = row.snapshot();
     sqlx::query("INSERT INTO calendar_settings_receipt (level,scope,actor,request_id,changes,snapshot) VALUES ($1,$2,$3,$4,$5,$6)")

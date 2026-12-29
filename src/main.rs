@@ -1,8 +1,12 @@
+#[cfg(test)]
+mod allocations;
 mod audit;
 mod booking;
 mod calendars;
+mod capacity;
 mod dav;
 mod event;
+mod guard;
 mod invitations;
 mod interchange;
 mod interchange_import;
@@ -13,6 +17,7 @@ mod routes;
 mod series;
 mod settings;
 mod sharing;
+mod storage;
 mod subscriptions;
 
 use anyhow::{Result, ensure};
@@ -63,6 +68,7 @@ struct App {
     readiness: Arc<Ed25519KeyPair>,
     access: ApplicationAccess,
     subscriptions: subscriptions::Policy,
+    capacity: capacity::Capacity,
 }
 
 #[derive(Deserialize)]
@@ -100,11 +106,15 @@ const UNAVAILABLE: Fault = Fault(
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.0,
             Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()})),
         )
-            .into_response()
+            .into_response();
+        if self.1 == capacity::BUSY.1 {
+            response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+        }
+        response
     }
 }
 impl From<sqlx::Error> for Fault {
@@ -204,8 +214,31 @@ async fn readiness(
     Ok(Json(json!({"proof":format!("{message}.{signature}")})))
 }
 
+/// Prepares a connection for its next user when it comes back to the pool, also from a request that gave up at a time
+/// limit or because its client went away. It covers two faults of sqlx 0.8.6, which 0.9.1 repairs, and a habit:
+/// - A statement that fails after its request gave up leaves its error on the connection. sqlx then closes the
+///   connection, which over TLS waits for PostgreSQL to say more and may never end, and the pool counts it as taken for
+///   good. When every connection is lost, nothing is answered until a restart (issue 4449). So the error is read here.
+/// - A `begin` that is given up leaves its transaction open. The next statement without a transaction of its own runs in
+///   it, is answered as done and is never committed (issue 4393). So any open transaction is ended here. The pair does
+///   nothing on a sound connection; `ROLLBACK` alone would put a warning into PostgreSQL's log each time. In a failed
+///   transaction `BEGIN` is refused, and then only `ROLLBACK` helps.
+/// - A connection keeps its buffers at the size of the largest content it has carried. So they shrink here; the last one
+///   goes with the ping that the pool sends next.
+async fn tidy(connection: &mut sqlx::PgConnection) -> std::result::Result<bool, sqlx::Error> {
+    use sqlx::{Connection, Executor};
+    let mut result = connection.execute("BEGIN; ROLLBACK").await;
+    for _ in 0..3 {
+        if !matches!(result, Err(sqlx::Error::Database(_))) { break; }
+        result = connection.execute("ROLLBACK").await;
+    }
+    result?;
+    connection.shrink_buffers();
+    Ok(true)
+}
 #[tokio::main]
 async fn main() -> Result<()> {
+    guard::quiet_panics();
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
@@ -230,8 +263,12 @@ async fn main() -> Result<()> {
         .parse::<PgConnectOptions>()?
         .ssl_mode(PgSslMode::VerifyFull)
         .ssl_root_cert(&ca_path);
+    // A statement of a request ends in time, so that no connection is held for ever. No statement needs that long: an
+    // import and a long list are many short ones. Migrations use their own connections above.
+    let options = options.options([("statement_timeout", "25000"), ("lock_timeout", "20000")]);
     let db = PgPoolOptions::new()
         .max_connections(8)
+        .after_release(|connection, _| Box::pin(tidy(connection)))
         .connect_with(options)
         .await?;
     let authorization = Client::new(&config.authorization_origin, &fs::read(&ca_path)?)
@@ -266,7 +303,8 @@ async fn main() -> Result<()> {
         config.organization.clone(),
         &fs::read(&ca_path)?,
     )?;
-    tokio::spawn(audit.run(db.clone()));
+    let (audit, changes) = (Arc::new(audit), db.clone());
+    tokio::spawn(guard::restarted("audit delivery", move || audit.clone().run(changes.clone())));
     let state = Arc::new(App {
         db,
         organization: config.organization,
@@ -275,8 +313,10 @@ async fn main() -> Result<()> {
         readiness: readiness_key,
         access,
         subscriptions: subscriptions::Policy::load()?,
+        capacity: capacity::Capacity::new(),
     });
-    tokio::spawn(subscriptions::run(state.clone()));
+    let worker = state.clone();
+    tokio::spawn(guard::restarted("subscription worker", move || subscriptions::run(worker.clone())));
     let app = Router::new()
         .route(PATH, get(routes::list).post(routes::change))
         .route("/api/v1/plugins/org.fuzzypeanut.calendar/resources", get(booking::discover))
@@ -291,6 +331,7 @@ async fn main() -> Result<()> {
             "/api/v1/plugins/org.fuzzypeanut.calendar/shares",
             get(sharing::list).post(sharing::change),
         )
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/shares/hidden", axum::routing::post(sharing::hide))
         .route(
             "/api/v1/plugins/org.fuzzypeanut.calendar/shares/recipients",
             axum::routing::post(sharing::search).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -325,6 +366,7 @@ async fn main() -> Result<()> {
             .layer(DefaultBodyLimit::max(512 * 1024)))
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", axum::routing::post(readiness))
+        .layer(axum::middleware::from_fn(guard::answer))
         .with_state(state);
     axum_server::bind_rustls(
         SocketAddr::from(([0, 0, 0, 0], 8080)),

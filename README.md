@@ -80,7 +80,10 @@ Organization group sharing is pending a least-privilege membership contract. Cal
 Use **Import calendar** to inspect an ICS file, choose a writable calendar you
 own, and resolve duplicate UIDs. Replacements require the revision shown in
 the review. A stale replacement cancels the batch. Imports are bounded to
-240 KiB and 500 event components. The supported subset uses date-valued
+240 KiB and 500 event components. A file that has more than one line or
+parameter for every 12 bytes, or more than 100 parameters on one line, is
+refused before it is read. The compact sample file in the tests has one for
+every 16 bytes. This also applies to CalDAV and to subscriptions. The supported subset uses date-valued
 all-day events, UTC or recognized IANA timezone identifiers, and Calendar's
 native recurrence rules. The parser rejects recurrence constructs it cannot
 represent. Calendar preserves usable IANA timezone definitions supplied by the
@@ -108,7 +111,71 @@ or UTC. CalDAV and subscriptions still require IANA names or UTC.
 **Export calendar** downloads one personal or named calendar. Named exports
 require full access and apply the current event visibility rules to every
 series and exception. Shared exports omit attendee and reminder details.
-An export is bounded to 2 MiB, 2,000 events and 4,000 exceptions.
+One file is bounded to 2 MiB, 2,000 events and 4,000 exceptions. The page
+downloads a larger calendar as several complete files. A single event that
+is larger than one file cannot be exported.
+
+## Limits on expensive answers
+
+Calendar builds event lists, exports, CalDAV answers and imports within a
+fixed share of its memory. An answer may use 4 MiB. Only a few expensive
+answers are built at the same time, and one member cannot occupy all of
+these places. A request that finds no place within 5 seconds is refused with
+`503`, `CALENDAR_BUSY` and `Retry-After`.
+
+No event is left out silently. A list of events that is too large is refused
+with `ANSWER_TOO_LARGE`. The page then asks for fewer days at a time and
+names a day it cannot show. A CalDAV report names each event that did not fit
+with the status `507`, so the device can ask for it again.
+
+The calendars that others share with a member have less room in the general
+view, usually 512 KiB together. One that does not fit is left out and named, and
+appears again in a shorter date range. Two limits remain: an event that is
+larger than 4 MiB with all its changed occurrences cannot be changed or deleted
+over CalDAV, only on the page (a device can also send at most 64 KiB for one
+event with its changed occurrences), and an answer of 4 MiB must be received within 60
+seconds, which needs about 560 kbit/s.
+
+## Limits on what is stored
+
+| | One calendar | One member |
+| --- | --- | --- |
+| Events | 10,000 | 20,000 |
+| Changed or cancelled occurrences | 20,000 | 40,000 |
+| Upcoming reservations | | 500 |
+
+These limits are fixed and apply to every organization. They bound what one
+member can add to the database. At 10 new events on each of 250 working days, a
+calendar is full after four years.
+
+| A member | sees |
+| --- | --- |
+| adds an event at the limit | "There is no room for more events. A calendar holds 10,000 and a member 20,000. Delete events that are no longer needed." |
+| changes one occurrence of a series at the limit | "There is no room for more changed occurrences. A calendar holds 20,000 and a member 40,000. Delete series that are no longer needed." |
+| makes a 501st upcoming reservation | "You have 500 upcoming reservations. Cancel one that you no longer need." |
+| imports a file that does not fit | the first or second message, and nothing of the file is stored |
+| adds an event with a phone or another CalDAV device | the device's own message; Calendar answers with the status `507` |
+
+An editor who adds events to somebody else's full calendar sees the same
+messages; the owner makes room by deleting events.
+
+Events count for the owner of the calendar, whoever adds them. A write that
+goes beyond a limit is refused as a whole with `EVENT_LIMIT`,
+`EXCEPTION_LIMIT` or `BOOKING_LIMIT` (over CalDAV with the status `507`). An
+import counts what it would really store. Data that is already above a limit
+stays readable, and it can be changed and deleted. Only cancelling occurrences
+has twice the room of the second row, so a member at that limit can still
+cancel one, or delete the series. Subscribed calendars do not count: a member
+has at most 100 calendars, and one feed is limited to 240 KiB.
+
+One list or CalDAV answer still holds at most 2,000 events and 4,000 changed
+occurrences. A larger calendar is read by date range, and exported in parts.
+
+Two kinds of small rows have no limit yet: the journal of changes, about 640
+bytes for each change, and reservations with their cancellations, about 360
+bytes each. A member who makes 10 changes on each of 250 working days and 100
+reservations adds about 1.6 MB in a year. See [the item for after
+1.0](prds/README.md#noted-for-after-10).
 
 ## Subscription inputs
 
@@ -148,8 +215,9 @@ The selected-calendar credentials use the existing connected-device
 lifecycle and `caldav` protocol purpose. The public development collection is
 `/dav/caldav/`, with discovery at `/.well-known/caldav`. Calendar supports
 discovery, calendar queries and multiget. Devices can create, update and delete
-events on selected calendars the account owns. Shared and subscribed calendars
-are read-only over CalDAV. Creation uses `If-None-Match: *`. Updates and deletes
+events on selected calendars the account owns, and on shared calendars where
+it is an editor or manager. Other shared calendars and subscribed calendars are
+read-only over CalDAV. Creation uses `If-None-Match: *`. Updates and deletes
 require the current strong ETag in `If-Match`. Fetch the current representation
 after a write before issuing a subsequent edit.
 

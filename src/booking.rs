@@ -36,6 +36,11 @@ const BUSY: Fault = Fault(
     "RESOURCE_BUSY",
     "This resource is already booked for at least one of those times.",
 );
+const BOOKING_LIMIT: Fault = Fault(
+    StatusCode::CONFLICT,
+    "BOOKING_LIMIT",
+    "You have 500 upcoming reservations. Cancel one that you no longer need.",
+);
 const HIDDEN: Fault = Fault(
     StatusCode::NOT_FOUND,
     "RESOURCE_UNAVAILABLE",
@@ -388,6 +393,8 @@ pub(crate) async fn mine(
     if range.end <= range.start || range.end - range.start > TimeDelta::days(94) {
         return Err(INVALID);
     }
+    // At most 2,000 small rows, but not for many requests at once.
+    let _slot = app.capacity.enter(who.sub, crate::capacity::Lane::Small).await?;
     let rows = sqlx::query_as(
         "SELECT b.id, b.revision, b.resource_id, r.name, b.schedule,
                 (r.open AND b.cancelled_at IS NULL AND NOT EXISTS (
@@ -623,6 +630,20 @@ pub(crate) async fn reserve(
         }
     }
     actor(&app, &headers).await?;
+    if operation == "create" {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("calendar-bookings:{org}:{}", who.sub)).execute(&mut *tx).await?;
+        let full: bool = sqlx::query_scalar(
+            "SELECT count(*) > 500 FROM calendar_bookings b
+             WHERE b.organization_id=$1 AND b.actor_id=$2 AND b.cancelled_at IS NULL AND EXISTS (
+                 SELECT 1 FROM calendar_booking_slots s
+                 WHERE (s.organization_id,s.resource_id,s.booking_id)=(b.organization_id,b.resource_id,b.id)
+                 AND s.ends_at > now())",
+        ).bind(org).bind(who.sub).fetch_one(&mut *tx).await?;
+        if full {
+            return Err(BOOKING_LIMIT);
+        }
+    }
     tx.commit().await?;
     Ok(change.result())
 }

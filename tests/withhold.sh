@@ -9,6 +9,8 @@
 #                               own limit is ended at once and would leave no trace of a COMMAND that hangs.
 #   withhold FILE               prints FILE without the invitation, or fails and prints nothing of it
 withhold() {
+    # With set -x in the caller, the trace would show the invitation. Tracing is off until the function returns.
+    { local -; set +x; } 2>/dev/null
     local file=$1 invitation=$FP_HOME/runtime/credentials/enrollment-invitation secret script shown=0
     local -a search
     if [[ -s "$invitation" ]]; then

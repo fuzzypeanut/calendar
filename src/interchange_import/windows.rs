@@ -28,7 +28,9 @@ fn offset(raw: &str) -> Result<i32, Fault> {
 
 fn annual_date(raw: &str, year: i32) -> Result<NaiveDate, Fault> {
     // No UNTIL, COUNT, INTERVAL, additional dates or other modifiers.
+    // The rrule parser panics on some text that is not ASCII.
     if raw.len() > 100
+        || !raw.is_ascii()
         || raw.split(';').count() != 3
         || !raw.split(';').all(|field| {
             matches!(
