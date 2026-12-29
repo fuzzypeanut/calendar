@@ -182,8 +182,9 @@ The selected-calendar credentials use the existing connected-device
 lifecycle and `caldav` protocol purpose. The public development collection is
 `/dav/caldav/`, with discovery at `/.well-known/caldav`. Calendar supports
 discovery, calendar queries and multiget. Devices can create, update and delete
-events on selected calendars the account owns. Shared and subscribed calendars
-are read-only over CalDAV. Creation uses `If-None-Match: *`. Updates and deletes
+events on selected calendars the account owns, and on shared calendars where
+it is an editor or manager. Other shared calendars and subscribed calendars are
+read-only over CalDAV. Creation uses `If-None-Match: *`. Updates and deletes
 require the current strong ETag in `If-Match`. Fetch the current representation
 after a write before issuing a subsequent edit.
 
