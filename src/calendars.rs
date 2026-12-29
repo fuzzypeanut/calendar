@@ -35,9 +35,10 @@ pub(crate) async fn list(
     headers: HeaderMap,
 ) -> Result<Json<Vec<VisibleCalendar>>, Fault> {
     let who = actor(&app, &headers).await?;
+    let groups = crate::sharing::groups(&app, &who).await?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
-    let received = crate::sharing::received(&app, &mut tx, &who).await?;
+    let received = crate::sharing::received(&mut tx, &who, groups).await?;
     let hidden: std::collections::HashSet<Uuid> = received.hidden.iter().map(|grant| grant.calendar_id).collect();
     let access = received.shown.into_iter().chain(received.surplus).chain(received.hidden)
         .map(|grant| (grant.calendar_id, grant.access)).collect::<std::collections::HashMap<_,_>>();

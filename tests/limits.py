@@ -202,12 +202,22 @@ def stored_bookings():
     print("PASS a member has at most 500 upcoming reservations")
 
 
+def many_groups():
+    """Shares with 202 groups. One of them may not be asked about, and OTHER is in calendar-team."""
+    assert request(actor=OTHER, query=RANGE + "&q=Group-only")
+    names = {entry["name"]: entry["access"] for entry in request(path="calendars", actor=OTHER)}
+    assert names["Group fixture"] == "limited" and not any(name.startswith("Team ") for name in names), names
+    view = request(actor=OTHER, query=RANGE + "&omitted=true")
+    assert view["omitted"] == [] and view["moreOmitted"] is False, view
+    print("PASS shares with many groups, and one that may not be asked about, hide nothing else")
+
+
 def audited():
     entry = dict(id=str(uuid4()), name="Audited calendar", color="#23716c")
     request(entry, path="calendars", key=entry["id"])
 
 
 if __name__ == "__main__":
-    {"audited": audited, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
+    {"many-groups": many_groups, "audited": audited, "shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
      "invitations": invitations, "stored-prepare": stored_prepare, "stored-calendar": stored_calendar,
      "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-bookings": stored_bookings}[sys.argv[1]]()

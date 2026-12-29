@@ -222,6 +222,10 @@ async fn visible_range(
     {
         return Err(INVALID);
     }
+    let groups = match range.calendar_id {
+        Some(_) => sharing::Groups::default(),
+        None => sharing::groups(app, who).await?,
+    };
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx).await?;
@@ -239,7 +243,7 @@ async fn visible_range(
     } else {
         // The member's own calendars come first, with limits that nobody else's events count towards.
         let own = read_range(&mut tx, who, who.sub, None, range, &OWN, &mut { OWN_WORK }, &mut room).await?;
-        let received = sharing::received(app, &mut tx, who).await?;
+        let received = sharing::received(&mut tx, who, groups).await?;
         more_omitted = received.more;
         omitted.extend(received.surplus.into_iter().map(|grant| {
             Omitted { calendar_id: grant.calendar_id, name: grant.name, reason: "shares" }

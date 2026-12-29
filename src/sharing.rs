@@ -58,7 +58,7 @@ pub(crate) struct Received {
     pub(crate) shown: Vec<Grant>,
     /// Up to 100 further ones, which the views leave out.
     pub(crate) surplus: Vec<Grant>,
-    /// There are more than `surplus` holds.
+    /// There are more than `surplus` holds, or there may be: not every group could be asked about.
     pub(crate) more: bool,
     /// Those that the member has hidden.
     pub(crate) hidden: Vec<Grant>,
@@ -73,43 +73,82 @@ struct GroupDecision {
     matched_group_ids: Vec<String>,
 }
 
-async fn matching_groups(
-    app: &App, who: &Claims, candidates: &[String],
-) -> Result<Vec<String>, Fault> {
-    let mut matching = Vec::new();
-    for group_ids in candidates.chunks(32) {
-        let body = serde_json::json!({
-            "check": {
-                "organizationId": who.organization_id,
-                "action": crate::ACTION,
-                "resource": {
-                    "organizationId": who.organization_id, "owner": crate::PLUGIN,
-                    "type": "platform.route", "id": "personal", "capabilityVersion": "1.0.0"
-                }
-            },
-            "groupIds": group_ids
-        });
-        let result: GroupDecision = app.authorization.request(
-            Method::POST, "/api/v1/authorization/group-membership/check",
-            &who.delegation, Some(&body), None,
-        ).await.map_err(|error| match error {
-            fuzzypeanut_sdk::Error::Api { status: 401 | 403, .. } => DENIED,
-            _ => crate::UNAVAILABLE,
-        })?;
-        if result.matched_group_ids.iter().any(|id| !group_ids.contains(id)) {
-            return Err(crate::UNAVAILABLE);
-        }
-        matching.extend(result.matched_group_ids);
+/// Ask Authorization in which of at most 32 groups the member is. None: it refused the question, which it also does
+/// when a single one of the groups may not be asked about.
+async fn ask_groups(app: &App, who: &Claims, group_ids: &[String]) -> Result<Option<Vec<String>>, Fault> {
+    let body = serde_json::json!({
+        "check": {
+            "organizationId": who.organization_id,
+            "action": crate::ACTION,
+            "resource": {
+                "organizationId": who.organization_id, "owner": crate::PLUGIN,
+                "type": "platform.route", "id": "personal", "capabilityVersion": "1.0.0"
+            }
+        },
+        "groupIds": group_ids
+    });
+    let answer: Result<GroupDecision, _> = app.authorization.request(
+        Method::POST, "/api/v1/authorization/group-membership/check",
+        &who.delegation, Some(&body), None,
+    ).await;
+    match answer {
+        Ok(result) if result.matched_group_ids.iter().all(|id| group_ids.contains(id)) => Ok(Some(result.matched_group_ids)),
+        Err(fuzzypeanut_sdk::Error::Api { status: 403, .. }) => Ok(None),
+        Err(fuzzypeanut_sdk::Error::Api { status: 401, .. }) => Err(DENIED),
+        _ => Err(UNAVAILABLE),
     }
-    Ok(matching)
 }
 
-pub(crate) async fn received(app: &App, db: &mut PgConnection, who: &Claims) -> Result<Received, Fault> {
-    let candidates: Vec<String> = sqlx::query_scalar(
-        "SELECT DISTINCT group_id FROM calendar_group_grants WHERE organization_id=$1 AND owner_id<>$2 LIMIT 129",
-    ).bind(&who.organization_id).bind(who.sub).fetch_all(&mut *db).await?;
-    if candidates.len() > 128 { return Err(crate::routes::RESULT_LIMIT); }
-    let groups = matching_groups(app, who, &candidates).await?;
+/// The groups of a member among those that calendars are shared with.
+#[derive(Default)]
+pub(crate) struct Groups {
+    matched: Vec<String>,
+    /// Not every group could be asked about.
+    more: bool,
+}
+
+/// Ask about any number of groups, with at most `calls` requests. A refused question is asked again in halves, so that
+/// a group that may not be asked about hides no other. A group without an answer gives no access.
+async fn matching_groups(app: &App, who: &Claims, candidates: &[String], mut calls: usize) -> Result<Groups, Fault> {
+    let mut open: Vec<&[String]> = candidates.chunks(32).rev().collect();
+    let mut groups = Groups::default();
+    while !open.is_empty() {
+        let round = open.split_off(open.len() - open.len().min(4).min(calls));
+        if round.is_empty() {
+            groups.more = true;
+            break;
+        }
+        calls -= round.len();
+        let answers = futures_util::future::join_all(round.iter().map(|part| ask_groups(app, who, part))).await;
+        for (part, answer) in round.into_iter().zip(answers) {
+            match answer? {
+                Some(matched) => groups.matched.extend(matched),
+                None if part.len() > 1 => {
+                    let (one, other) = part.split_at(part.len() / 2);
+                    open.extend([other, one]);
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(groups)
+}
+
+/// The groups that decide what others share with a member. Call it without an open transaction: it waits for
+/// Authorization.
+pub(crate) async fn groups(app: &App, who: &Claims) -> Result<Groups, Fault> {
+    const ASKED: usize = 1024;
+    let mut candidates: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT group_id FROM calendar_group_grants WHERE organization_id=$1 AND owner_id<>$2 ORDER BY group_id LIMIT $3",
+    ).bind(&who.organization_id).bind(who.sub).bind(ASKED as i64 + 1).fetch_all(&app.db).await?;
+    let more = candidates.len() > ASKED;
+    candidates.truncate(ASKED);
+    let mut groups = matching_groups(app, who, &candidates, 128).await?;
+    groups.more |= more;
+    Ok(groups)
+}
+
+pub(crate) async fn received(db: &mut PgConnection, who: &Claims, groups: Groups) -> Result<Received, Fault> {
     // Every owner's first calendar comes before anybody's second one, so that a member who shares many calendars
     // does not displace the calendars of others.
     let rows: Vec<(Uuid, Uuid, i16, String, bool)> = sqlx::query_as(
@@ -130,8 +169,8 @@ pub(crate) async fn received(app: &App, db: &mut PgConnection, who: &Claims) -> 
                      ON h.organization_id=$1 AND h.member_id=$2 AND h.calendar_id=a.calendar_id
              ) AS turns
          ) AS places WHERE place <= $4 ORDER BY hidden,place",
-    ).bind(&who.organization_id).bind(who.sub).bind(&groups).bind(LISTED as i64 + 1).fetch_all(db).await?;
-    let mut received = Received::default();
+    ).bind(&who.organization_id).bind(who.sub).bind(&groups.matched).bind(LISTED as i64 + 1).fetch_all(db).await?;
+    let mut received = Received { more: groups.more, ..Received::default() };
     for (owner_id, calendar_id, access, name, hidden) in rows {
         let grant = Grant { owner_id, calendar_id, access, name };
         if hidden {
@@ -211,7 +250,7 @@ pub(crate) async fn calendar_access(
         "SELECT group_id,access FROM calendar_group_grants WHERE organization_id=$1 AND owner_id=$2 AND calendar_id=$3"
     ).bind(&who.organization_id).bind(owner).bind(calendar).fetch_all(&mut *db).await?;
     let candidates: Vec<_> = rows.iter().map(|(id,_)| id.clone()).collect();
-    let matched = matching_groups(app, who, &candidates).await?;
+    let matched = matching_groups(app, who, &candidates, 32).await?.matched;
     let access = rows.into_iter().filter(|(id,_)| matched.contains(id)).map(|(_,access)| access)
         .chain(direct).max().ok_or(DENIED)?;
     Ok((owner, Access::from_value(access)?))
@@ -443,7 +482,7 @@ pub(crate) async fn change(
 
     if let Some(group) = change.group_id.as_ref() {
         if let Some(level) = change.access {
-            matching_groups(&app, &who, std::slice::from_ref(group)).await?;
+            ask_groups(&app, &who, std::slice::from_ref(group)).await?.ok_or(DENIED)?;
             let allowed: bool = sqlx::query_scalar(
                 "SELECT count(*) < 32 OR coalesce(bool_or(group_id=$4),false) FROM calendar_group_grants
                  WHERE organization_id=$1 AND owner_id=$2 AND calendar_id=$3",

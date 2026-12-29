@@ -82,7 +82,7 @@ def prepare():
     resource = dict(organizationId=ORG, owner=PLUGIN, type="platform.route", id="personal",
                     capabilityVersion="1.0.0")
     write("group-admission.json", [dict(organizationId=ORG, action=ACTION, resource=resource,
-                                      groupIds=["calendar-team"])])
+                                      groupIds=["calendar-team", *(f"a-team-{n}" for n in range(1, 201))])])
     policy = json.loads((ROOT / f"policy-{ORG}").read_text())
     write("sharing-admission.json", [dict(issuer=workload, route=resource, action=ACTION,
                                           resourceType="calendar", groupIds=["calendar-team"])])

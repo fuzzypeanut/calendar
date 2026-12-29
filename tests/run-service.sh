@@ -166,6 +166,7 @@ SQL
             fixture increment-two
             if [[ "${CALENDAR_GROUP_TEST:-0}" == 1 ]]; then
                 fixture group-sharing
+                source tests/groups.sh
                 if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then fixture caldav-group-write; fi
                 command_as_migrator authorization "$authorization" install-policy calendar-test calendar-test 1 /fixture/policy-withdrawn
                 fixture group-withdrawn
