@@ -20,12 +20,19 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/fp-calendar-compat.XXXXXXXX")
 tag="fp-calendar-compat-$(basename "$work" | cut -d . -f 2 | tr '[:upper:]' '[:lower:]')"
 built=()
 cleanup() {
-    if ((${#built[@]})); then docker image rm "${built[@]}" >/dev/null 2>&1 || true; fi
+    if ((${#built[@]})); then docker image rm --no-prune "${built[@]}" >/dev/null 2>&1 || true; fi
     rm -rf -- "$work" 2>/dev/null || docker run --rm --network none -v "$work:/work" --entrypoint sh "$rust" -c 'rm -rf /work/* /work/.[!.]*' || true
     rm -rf -- "$work" 2>/dev/null || true
 }
 trap cleanup EXIT
 step() { printf '\n== %s\n' "$*"; }
+# Runs one image build without its output. A build that fails shows the last 60 lines.
+build() {
+    docker build "$@" >"$work/build.log" 2>&1 && return
+    echo "FAIL docker build $*. Its last lines:"
+    tail -n 60 "$work/build.log"
+    return 1
+}
 case "$suites" in all|service|browser) ;; *) echo "usage: bash tests/compat.sh [pinned|latest] [all|service|browser]" >&2; exit 2 ;; esac
 
 case "$mode" in
@@ -74,10 +81,10 @@ fi
 
 if [[ "$suites" == all || "$suites" == service ]]; then
     step "Build Calendar against the platform's SDK and design system at $commit"
-    docker build -q -t "$tag-calendar" "$work/src" >/dev/null
+    build -t "$tag-calendar" "$work/src"
     built+=("$tag-calendar")
-    docker build -q --target artifact --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" \
-        -t "$tag-web" "$work/src" >/dev/null
+    build --target artifact --build-arg "FP_PLATFORM_COMMIT=$commit" -f "$work/src/Web.Dockerfile" \
+        -t "$tag-web" "$work/src"
     built+=("$tag-web")
     cid=$(docker create "$tag-web" none)
     docker cp "$cid:/dist/." "$work/dist/"
@@ -86,13 +93,13 @@ if [[ "$suites" == all || "$suites" == service ]]; then
     for service in authorization audit; do
         awk '{print} /^FROM .* AS .*$/ {print "ENV CARGO_BUILD_JOBS=4"}' "$work/platform/components/$service/Dockerfile" \
             >"$work/$service.Dockerfile"
-        docker build -q -f "$work/$service.Dockerfile" -t "$tag-$service" "$work/platform/components/$service" >/dev/null
+        build -f "$work/$service.Dockerfile" -t "$tag-$service" "$work/platform/components/$service"
         built+=("$tag-$service")
     done
     echo "PASS built the Calendar service and module and the platform's Authorization and Audit at $commit"
 
     step "Rust unit tests"
-    docker build -q --target test "$work/src" >/dev/null
+    build --target test "$work/src"
     echo "PASS Calendar unit tests with the SDK at $commit"
 
     step "Storage: migrations, scoped range overlap and exclusive all-day ends in PostgreSQL"

@@ -6,6 +6,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
 };
 use chrono::{DateTime, Utc};
+use fuzzypeanut_sdk::Access;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -178,6 +179,7 @@ struct Subscription {
     minutes: i32,
     refreshed_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
+    paused: bool,
 }
 
 pub(crate) async fn check_writable(
@@ -203,7 +205,7 @@ pub(crate) async fn list(
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
     let items: Vec<Subscription> = sqlx::query_as(
-        "SELECT s.calendar_id AS id,c.name,s.interval_minutes AS minutes,s.refreshed_at,s.last_error
+        "SELECT s.calendar_id AS id,c.name,s.interval_minutes AS minutes,s.refreshed_at,s.last_error,s.denied_at IS NOT NULL AS paused
          FROM calendar_subscriptions s JOIN calendars c USING (organization_id,owner_id)
          WHERE c.id=s.calendar_id AND s.organization_id=$1 AND s.owner_id=$2 ORDER BY c.name,c.id LIMIT 100",
     ).bind(&who.organization_id).bind(who.sub).fetch_all(&app.db).await?;
@@ -347,26 +349,131 @@ pub(crate) async fn run(app: Arc<App>) {
     if app.subscriptions.destinations.is_empty() {
         return;
     }
+    let mut report = Report::default();
     loop {
         if let Err(error) = refresh_one(&app).await {
             eprintln!("Calendar subscription refresh pending: {error}");
+        }
+        if let Err(error) = report.write(&app).await {
+            eprintln!("Calendar background access: {error}");
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
+/// Those of the owners who may use Calendar now (PRD 0098). Only the platform's explicit "no" is recorded. Without an
+/// answer nothing is refreshed either, but nothing is recorded about the owner. The subscription stays in both cases.
+async fn permitted(app: &App, owners: &[Uuid]) -> Vec<Uuid> {
+    let (allowed, denied) = answers(app, owners).await;
+    if !denied.is_empty() {
+        let recorded = sqlx::query(
+            "UPDATE calendar_subscriptions SET denied_at=coalesce(denied_at,now()),checked_at=now() WHERE organization_id=$1 AND owner_id=ANY($2)",
+        ).bind(&app.organization).bind(&denied).execute(&app.db).await;
+        if let Err(error) = recorded {
+            eprintln!("Calendar background access: a denial was not recorded: {error}");
+        }
+    }
+    allowed
+}
+
+/// The owners that the platform allows and those that it denies. Any other owner got no answer.
+async fn answers(app: &App, owners: &[Uuid]) -> (Vec<Uuid>, Vec<Uuid>) {
+    let ids: Vec<String> = owners.iter().map(Uuid::to_string).collect();
+    let asked: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let answers = app.access.check(&app.authorization, &app.organization, &asked).await;
+    let with = |access| {
+        owners.iter().zip(&ids).filter(|(_, id)| answers.get(*id) == Some(&access)).map(|(owner, _)| *owner).collect::<Vec<_>>()
+    };
+    (with(Access::Allowed), with(Access::Denied))
+}
+
+/// Give a refresh back without a result. It is due at once, but starts only when the owner may use Calendar.
+async fn release(app: &App, task: &Task) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE calendar_subscriptions SET fence=NULL,next_refresh=now()
+         WHERE organization_id=$1 AND owner_id=$2 AND calendar_id=$3 AND fence=$4",
+    ).bind(&app.organization).bind(task.owner_id).bind(task.calendar_id).bind(task.fence).execute(&app.db).await?;
+    Ok(())
+}
+
+/// What an administrator needs to notice subscriptions that stand still. It names no member and no calendar.
+pub(crate) async fn background(app: &App) -> Result<Value, sqlx::Error> {
+    let (paused, since): (i64, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT count(DISTINCT owner_id),min(denied_at) FROM calendar_subscriptions WHERE organization_id=$1 AND denied_at IS NOT NULL",
+    ).bind(&app.organization).fetch_one(&app.db).await?;
+    let platform = app.access.health().await;
+    Ok(json!({"pausedMembers":paused,"deniedSince":since,"unansweredChecks":platform.failures,"lastCheckStatus":platform.status}))
+}
+
+/// One log line when refreshing stops or starts again for members, and one an hour while it stands still.
+#[derive(Default)]
+struct Report {
+    paused: i64,
+    unanswered: bool,
+    logged: Option<tokio::time::Instant>,
+}
+
+impl Report {
+    async fn write(&mut self, app: &App) -> Result<(), sqlx::Error> {
+        let state = background(app).await?;
+        let paused = state["pausedMembers"].as_i64().unwrap_or(0);
+        // One failed check passes unnoticed; repeated ones mean that no subscription is refreshed.
+        let unanswered = state["unansweredChecks"].as_u64().unwrap_or(0) > 3;
+        let changed = (paused, unanswered) != (self.paused, self.unanswered);
+        let hour = Duration::from_secs(3600);
+        if changed || ((paused > 0 || unanswered) && self.logged.is_none_or(|at| at.elapsed() >= hour)) {
+            if unanswered {
+                let status = &state["lastCheckStatus"];
+                let advice = if *status == 404 { ". This platform is older than this Calendar: update the platform" } else { "" };
+                eprintln!("Calendar background access: the platform does not say who may use Calendar (last status {status}), so no subscription is refreshed{advice}");
+            }
+            eprintln!(
+                "Calendar background access: subscriptions are paused for {paused} member(s) who may not use Calendar now; first denial {}",
+                state["deniedSince"].as_str().unwrap_or("none"),
+            );
+            self.logged = Some(tokio::time::Instant::now());
+        }
+        (self.paused, self.unanswered) = (paused, unanswered);
+        Ok(())
+    }
+}
+
 async fn refresh_one(app: &App) -> Result<(), sqlx::Error> {
+    // A denied owner is asked about again once a minute, by one replica or another.
+    let owners: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT owner_id FROM calendar_subscriptions WHERE organization_id=$1 AND next_refresh<=now()
+         AND (checked_at IS NULL OR denied_at IS NULL OR checked_at<now()-interval '1 minute')
+         GROUP BY owner_id ORDER BY min(next_refresh),owner_id LIMIT 100",
+    ).bind(&app.organization).fetch_all(&app.db).await?;
+    if owners.is_empty() {
+        return Ok(());
+    }
+    let owners = permitted(app, &owners).await;
+    // Access that has returned. A denial from the last seconds may be newer than this answer and stays.
+    sqlx::query(
+        "UPDATE calendar_subscriptions SET denied_at=NULL WHERE organization_id=$1 AND owner_id=ANY($2)
+         AND denied_at IS NOT NULL AND checked_at<now()-interval '5 seconds'",
+    ).bind(&app.organization).bind(&owners).execute(&app.db).await?;
     let claimed: Option<Task> = sqlx::query_as(
         "WITH due AS (
             SELECT organization_id,owner_id,calendar_id FROM calendar_subscriptions
             WHERE organization_id=$1 AND next_refresh<=now()
+              AND denied_at IS NULL AND owner_id=ANY($3)
             ORDER BY next_refresh,calendar_id FOR UPDATE SKIP LOCKED LIMIT 1
          ) UPDATE calendar_subscriptions s SET fence=$2,next_refresh=now()+interval '2 minutes'
          FROM due WHERE (s.organization_id,s.owner_id,s.calendar_id)=(due.organization_id,due.owner_id,due.calendar_id)
          RETURNING s.owner_id,s.calendar_id,s.source,s.fence",
-    ).bind(&app.organization).bind(Uuid::new_v4()).fetch_optional(&app.db).await?;
+    ).bind(&app.organization).bind(Uuid::new_v4()).bind(&owners).fetch_optional(&app.db).await?;
     let Some(task) = claimed else { return Ok(()) };
-    let downloaded = app.subscriptions.download(&task.source).await;
+    // The database may have kept the claim waiting for longer than the answer holds.
+    if permitted(app, &[task.owner_id]).await.is_empty() {
+        return release(app, &task).await;
+    }
+    let owner = task.owner_id.to_string();
+    let downloaded = tokio::select! {
+        downloaded = app.subscriptions.download(&task.source) => downloaded,
+        _ = app.access.lost(&app.authorization, &app.organization, &owner) => return release(app, &task).await,
+    };
     let mut tx = app.db.begin().await?;
     let current: Option<Uuid> = sqlx::query_scalar(
         "SELECT fence FROM calendar_subscriptions WHERE organization_id=$1 AND owner_id=$2 AND calendar_id=$3
@@ -396,6 +503,13 @@ async fn refresh_one(app: &App) -> Result<(), sqlx::Error> {
         "update",
     )
     .await?;
+    // Access may have ended while a slow server answered or while this waited for a lock. This transaction holds the
+    // subscription, so a denial is recorded only after it has ended.
+    if answers(app, &[task.owner_id]).await.0.is_empty() {
+        tx.rollback().await?;
+        permitted(app, &[task.owner_id]).await;
+        return release(app, &task).await;
+    }
     tx.commit().await?;
     Ok(())
 }

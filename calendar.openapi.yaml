@@ -241,7 +241,7 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/subscriptions:
     get:
       operationId: listCalendarSubscriptions
-      description: List the current actor's read-only feeds and sanitized refresh results. Source URLs remain private.
+      description: List the current actor's read-only feeds and sanitized refresh results. paused is true while the platform does not allow the owner's subscriptions to be refreshed. Source URLs remain private.
       responses:
         '200':
           description: Subscription status and whether any destinations are enabled

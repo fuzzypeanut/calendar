@@ -25,7 +25,7 @@ use axum::{
 };
 use axum_server::tls_rustls::RustlsConfig;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use fuzzypeanut_sdk::{Client, ResourceReference};
+use fuzzypeanut_sdk::{ApplicationAccess, Client, ResourceReference, application_access};
 use ring::signature::Ed25519KeyPair;
 use rustls::{
     RootCertStore, ServerConfig,
@@ -60,7 +60,8 @@ struct App {
     organization: String,
     authorization: Client,
     principal: String,
-    readiness: Ed25519KeyPair,
+    readiness: Arc<Ed25519KeyPair>,
+    access: ApplicationAccess,
     subscriptions: subscriptions::Policy,
 }
 
@@ -176,18 +177,19 @@ struct Challenge {
     challenge: Uuid,
 }
 
-async fn health(State(app): State<Arc<App>>) -> Result<StatusCode, Fault> {
+/// Ready while the database answers. Paused subscriptions are reported, but do not make Calendar unhealthy.
+async fn health(State(app): State<Arc<App>>) -> Result<Json<Value>, Fault> {
     sqlx::query("SELECT id FROM calendar_events LIMIT 0")
         .execute(&app.db)
         .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(json!({"background":subscriptions::background(&app).await?})))
 }
 
 async fn readiness(
     State(app): State<Arc<App>>,
     Json(challenge): Json<Challenge>,
 ) -> Result<Json<Value>, Fault> {
-    health(State(app.clone())).await?;
+    let _ = health(State(app.clone())).await?;
     let now = chrono::Utc::now().timestamp();
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
     let claims = URL_SAFE_NO_PAD.encode(
@@ -241,6 +243,13 @@ async fn main() -> Result<()> {
     let readiness_key =
         Ed25519KeyPair::from_pkcs8_maybe_unchecked(&fs::read(bundle.join("readiness.pk8"))?)
             .map_err(|_| anyhow::anyhow!("invalid readiness key"))?;
+    let readiness_key = Arc::new(readiness_key);
+    let signer = readiness_key.clone();
+    let access = ApplicationAccess::new(
+        config.workload_identity.clone(),
+        application_access::Route { action: ACTION.into(), route_id: "personal".into(), capability_version: "1.0.0".into() },
+        move |message| signer.sign(message).as_ref().to_vec(),
+    );
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&ca_path)? {
         roots.add(cert?)?;
@@ -264,6 +273,7 @@ async fn main() -> Result<()> {
         authorization,
         principal: config.workload_identity,
         readiness: readiness_key,
+        access,
         subscriptions: subscriptions::Policy::load()?,
     });
     tokio::spawn(subscriptions::run(state.clone()));

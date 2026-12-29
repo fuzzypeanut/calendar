@@ -2,16 +2,22 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import ssl
+import time
 
 
 class Feed(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/calendar.ics":
+        print("GET", time.time(), flush=True)
+        if self.path in ("/calendar.ics", "/slow.ics"):
             content = Path("/fixture/subscription.ics").read_bytes()
             self.send_response(200)
             self.send_header("Content-Type", "text/calendar")
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
+            if self.path == "/slow.ics":
+                self.wfile.write(content[:20])
+                time.sleep(9)
+                content = content[20:]
             self.wfile.write(content)
         elif self.path == "/redirect":
             self.send_response(302)
