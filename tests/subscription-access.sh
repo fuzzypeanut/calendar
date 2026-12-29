@@ -64,7 +64,8 @@ for reason in grant member denied organization account; do
     echo "MEASURED $reason: last refresh $last s after the withdrawal, first one $(row "round((extract(epoch FROM refreshed_at) - $at)::numeric, 1)") s after its return"
 done
 [[ "$(docker logs "$project-api" 2>&1 | grep -c 'subscriptions are paused for 1 member(s)')" -ge 1 ]] || { echo 'FAIL the log does not say that subscriptions are paused'; exit 1; }
-! docker logs "$project-api" 2>&1 | grep -q "$owner" || { echo 'FAIL the log names a member'; exit 1; }
+# grep reads to the end: with -q it stops at the first match, docker logs fails, and pipefail turns a match into none.
+! docker logs "$project-api" 2>&1 | grep "$owner" >/dev/null || { echo 'FAIL the log names a member'; exit 1; }
 echo 'PASS every withdrawal stops refreshes within 5 seconds on two replicas, keeps the calendar, is logged without names, and ends when access returns'
 
 # A feed that takes 9 seconds, while access ends after the first.
