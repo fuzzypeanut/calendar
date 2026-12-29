@@ -465,6 +465,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "tokio",
+ "tower",
  "uuid",
  "windows-zones",
 ]

@@ -4,6 +4,7 @@ mod calendars;
 mod capacity;
 mod dav;
 mod event;
+mod guard;
 mod invitations;
 mod interchange;
 mod interchange_import;
@@ -213,6 +214,7 @@ async fn readiness(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    guard::quiet_panics();
     rustls::crypto::ring::default_provider()
         .install_default()
         .map_err(|_| anyhow::anyhow!("TLS provider unavailable"))?;
@@ -334,6 +336,7 @@ async fn main() -> Result<()> {
             .layer(DefaultBodyLimit::max(512 * 1024)))
         .route("/health", get(health))
         .route("/.well-known/fp/readiness", axum::routing::post(readiness))
+        .layer(axum::middleware::from_fn(guard::answer))
         .with_state(state);
     axum_server::bind_rustls(
         SocketAddr::from(([0, 0, 0, 0], 8080)),

@@ -930,6 +930,18 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_weekday_in_an_embedded_timezone_is_refused() {
+        let zone = |day: &str| format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Eastern Standard Time\r\nBEGIN:STANDARD\r\nDTSTART:20071104T020000\r\nRRULE:FREQ=YEARLY;BYDAY={day};BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:20070311T020000\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n"
+        );
+        let fields = "DTSTART;TZID=Eastern Standard Time:20260302T090000\r\nDTEND;TZID=Eastern Standard Time:20260302T100000";
+        assert!(parse(&calendar(fields, &zone("1SU")), Source::File).is_ok());
+        for day in ["1é", "éU", "1Sé", "é"] {
+            assert!(parse(&calendar(fields, &zone(day)), Source::File).is_err(), "{day}");
+        }
+    }
+
+    #[test]
     fn only_imports_translate_windows_timezones() {
         let input = calendar(
             "DTSTART;TZID=\"W. Europe Standard Time\":20260910T090000\r\nDTEND;TZID=W. Europe Standard Time:20260910T100000",
