@@ -17,6 +17,7 @@ const receivedIcs = ['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VEVENT','UID:'+recei
   'SUMMARY:Received fixture','DTSTART;VALUE=DATE:20261208','DTEND;VALUE=DATE:20261209','END:VEVENT','END:VCALENDAR',''].join('\r\n')
 const responses = []
 const retries = []
+const exported = []
 const server = createServer(async (request, response) => {
   if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.mail/scheduling/')) {
     const path = request.url.split('/scheduling/')[1]
@@ -51,6 +52,14 @@ const server = createServer(async (request, response) => {
     response.writeHead(200, {'Content-Type':'application/json'}).end(JSON.stringify({
       items:[{name:'Frank Fixture',email:'frank@example.test'}]
     }))
+    return
+  }
+  if (request.url?.startsWith('/api/v1/plugins/org.fuzzypeanut.calendar/export?')) {
+    const query = new URL(request.url, 'http://fixture').searchParams
+    assert.equal(query.get('parts'), 'true')
+    exported.push(query.get('after'))
+    response.writeHead(200, {'Content-Type':'text/calendar; charset=utf-8'}).end('BEGIN:VCALENDAR\r\nVERSION:2.0\r\n'
+      + (query.get('after') ? '' : 'X-FUZZYPEANUT-NEXT:' + mailOperation + '\r\n') + 'END:VCALENDAR\r\n')
     return
   }
   if (request.url === '/main.js') {
@@ -125,6 +134,16 @@ const server = createServer(async (request, response) => {
             operations:[{operationId:'${mailOperation}',accountId:'${mailAccount}',method:'REQUEST',recipients:['someone@example.test'],
               calendar:'VCALENDAR\\r\\nSEQUENCE:1\\r\\nEND:VCALENDAR'}],
             organizer:{accountId:'${mailAccount}',cancelled:false},responses:[]
+          }
+          if (path.startsWith('/events?') && window.crowdedDay) {
+            const query = new URLSearchParams(path.slice(8))
+            const first = query.get('startDate'), last = query.get('endDate')
+            const length = (Date.parse(last) - Date.parse(first)) / 86400000
+            if (length > 3 || (first <= window.crowdedDay && last > window.crowdedDay)) throw Error('ANSWER_TOO_LARGE')
+            return [...entries.values()].filter(event => {
+              const day = event.details.when.start.slice(0, 10)
+              return day >= first && day < last
+            })
           }
           if (!options?.method) return [...entries.values()]
           if (!options.headers['Idempotency-Key']) throw Error('Missing request ID')
@@ -488,6 +507,27 @@ try {
     assert.equal(await upgrade.evaluate(() => localStorage.getItem('fp.calendar.schedule.test.upgraded') !== null), locked)
     await upgrade.close()
   }
+  const crowded = await browser.newPage({ timezoneId: 'UTC' })
+  crowded.setDefaultTimeout(8000)
+  crowded.on('pageerror', error => failures.push(error.message))
+  const crowdedDay = new Date().toISOString().slice(0, 10)
+  await crowded.addInitScript(day => { window.crowdedDay = day }, crowdedDay)
+  await crowded.goto('http://127.0.0.1:' + server.address().port)
+  const missing = crowded.getByText(/Events that are too large to show together/)
+  await missing.waitFor()
+  // Only the crowded day is named. The other days were read in parts.
+  assert.deepEqual((await missing.textContent()).match(/\d{4}-\d{2}-\d{2}/g), [crowdedDay])
+  const downloads = []
+  crowded.on('download', download => downloads.push(download.suggestedFilename()))
+  await crowded.getByLabel('Calendar settings',{exact:true}).press('Enter')
+  await crowded.getByRole('button',{name:'Export calendar',exact:true}).click()
+  const exportDialog = crowded.getByRole('dialog',{name:'Export calendar'})
+  await exportDialog.getByRole('button',{name:'Download ICS'}).click()
+  await exportDialog.waitFor({state:'hidden'})
+  assert.deepEqual(exported, [null, mailOperation])
+  assert.deepEqual(downloads, ['calendar-1-of-2.ics', 'calendar-2-of-2.ics'])
+  await crowded.close()
+  console.log('Calendar Chromium fixture passed reading a crowded range in parts and exporting in several files.')
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
 } finally {

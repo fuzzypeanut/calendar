@@ -108,6 +108,16 @@ pub(crate) enum InvalidEvent {
 }
 
 impl Details {
+    /// The memory that this event uses, near enough to bound an answer.
+    pub(crate) fn weight(&self) -> usize {
+        let actors = match &self.visibility {
+            Visibility::Custom { actors } => actors.len() * 16,
+            _ => 0,
+        };
+        let attendees: usize = self.attendees.iter().map(|attendee| size_of::<Attendee>() + attendee.email.len()).sum();
+        size_of::<Self>() + self.title.len() + self.description.len() + self.location.len() + actors + attendees
+    }
+
     pub(crate) fn matches(&self, query: &str) -> bool {
         [&self.title, &self.description, &self.location]
             .iter()

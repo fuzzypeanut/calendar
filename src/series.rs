@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use sqlx::{PgConnection, postgres::types::PgRange, types::Json};
 use uuid::Uuid;
 
 use crate::{
     Claims, Fault, INVALID, UNAVAILABLE,
+    capacity::{Room, TOO_LARGE},
     event::{Bounds, Details},
     recurrence::{RepeatEnd, RepeatError},
     routes::{Event, RESULT_LIMIT, Range, STALE, checked_bounds},
@@ -50,6 +52,7 @@ pub(crate) async fn append_occurrences(
     calendar: Option<Uuid>,
     range: &Range,
     work: &mut usize,
+    room: &mut Room,
     output: &mut Vec<Event>,
 ) -> Result<(), Fault> {
     let through = range
@@ -60,7 +63,8 @@ pub(crate) async fn append_occurrences(
         .start_date
         .checked_sub_days(Days::new(368))
         .ok_or(INVALID)?;
-    let overrides: Vec<Override> = sqlx::query_as(
+    // Read row by row, so that a limit ends the reading before the rest is held in memory.
+    let mut overrides = sqlx::query_as::<_, Override>(
         "SELECT e.id,e.revision,o.occurrence_date AS occurrence,o.details,
                 lower(o.timed) AS start,upper(o.timed) AS end,e.details AS series_details,
                 coalesce(o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'),false) AS in_range
@@ -71,15 +75,16 @@ pub(crate) async fn append_occurrences(
               o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'))
          LIMIT 4001",
     ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
-     .bind(range.start_date).bind(range.end_date).bind(earliest).bind(through).bind(calendar).fetch_all(&mut *db).await?;
-    if overrides.len() > 4000 {
-        return Err(RESULT_LIMIT);
-    }
+     .bind(range.start_date).bind(range.end_date).bind(earliest).bind(through).bind(calendar).fetch(&mut *db);
     let mut replaced = HashSet::new();
-    for row in overrides {
+    while let Some(row) = overrides.try_next().await? {
+        if replaced.len() == 4000 {
+            return Err(RESULT_LIMIT);
+        }
         replaced.insert((row.id, row.occurrence));
         if row.in_range {
             let details = row.details.ok_or(UNAVAILABLE)?;
+            room.take(details.weight() + row.series_details.weight())?;
             output.push(Event {
                 id: row.id,
                 revision: row.revision,
@@ -92,14 +97,21 @@ pub(crate) async fn append_occurrences(
             });
         }
     }
-    let series: Vec<Series> = sqlx::query_as(
+    drop(overrides);
+    let mut found = sqlx::query_as::<_, Series>(
         "SELECT id,revision,details,recurrence_cutoff FROM calendar_events
          WHERE organization_id=$1 AND owner_id=$2 AND details ? 'repeat' AND ($5::uuid IS NULL OR calendar_id=$5)
          AND coalesce(lower(all_day), (lower(timed) AT TIME ZONE 'UTC')::date) <= $3
          AND (recurrence_cutoff IS NULL OR recurrence_cutoff >= $4)
          AND (details#>>'{repeat,end,date}' IS NULL OR (details#>>'{repeat,end,date}')::date >= $4)
          LIMIT 201",
-    ).bind(&who.organization_id).bind(owner).bind(through).bind(earliest).bind(calendar).fetch_all(&mut *db).await?;
+    ).bind(&who.organization_id).bind(owner).bind(through).bind(earliest).bind(calendar).fetch(&mut *db);
+    let mut series = Vec::new();
+    while let Some(row) = found.try_next().await? {
+        room.take(row.details.weight())?;
+        series.push(row);
+    }
+    drop(found);
     if series.len() > 200 || output.len() > 2000 {
         return Err(RESULT_LIMIT);
     }
@@ -109,6 +121,9 @@ pub(crate) async fn append_occurrences(
             .recurrence_cutoff
             .and_then(|date| date.pred_opt())
             .map_or(through, |end| through.min(end));
+        // Every occurrence carries its own details and those of the series.
+        let weight = 2 * series.details.weight();
+        let mut full = false;
         repeat
             .visit(series.details.date(), through, work, |date, _| {
                 let Ok(occurrence) = series.details.on_date(date) else {
@@ -117,7 +132,7 @@ pub(crate) async fn append_occurrences(
                 let Ok(bounds) = occurrence.time_bounds() else {
                     return false;
                 };
-                if date < earliest || replaced.contains(&(series.id, date)) || output.len() > 2000 {
+                if full || date < earliest || replaced.contains(&(series.id, date)) || output.len() > 2000 {
                     return true;
                 }
                 let (start, end) = match bounds {
@@ -131,6 +146,10 @@ pub(crate) async fn append_occurrences(
                     }
                     _ => return true,
                 };
+                if room.take(weight).is_err() {
+                    full = true;
+                    return true;
+                }
                 output.push(Event {
                     id: series.id,
                     revision: series.revision,
@@ -144,6 +163,9 @@ pub(crate) async fn append_occurrences(
                 true
             })
             .map_err(repeat_fault)?;
+        if full {
+            return Err(TOO_LARGE);
+        }
         if output.len() > 2000 {
             return Err(RESULT_LIMIT);
         }

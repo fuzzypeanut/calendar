@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+};
 
 use axum::{
     extract::{Query, State},
@@ -6,12 +9,14 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, NaiveDate, Utc};
+use futures_util::TryStreamExt;
 use serde::Deserialize;
 use sqlx::{PgConnection, types::Json};
 use uuid::Uuid;
 
 use crate::{
     App, Claims, DENIED, Fault, INVALID, UNAVAILABLE, actor,
+    capacity::{self, TOO_LARGE},
     event::{AttendeeRole, Availability, Bounds, Details, EventStatus, Visibility},
     recurrence::RepeatEnd,
     routes::RESULT_LIMIT,
@@ -49,6 +54,10 @@ pub(crate) fn write_lines(output: &mut String, lines: impl IntoIterator<Item = S
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ExportQuery {
     calendar_id: Option<Uuid>,
+    /// Accept a part of the calendar, and where to continue.
+    #[serde(default)]
+    parts: bool,
+    after: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -190,6 +199,8 @@ fn truncate_series(
     Ok(true)
 }
 
+/// One file, or with `parts` as much of the calendar as one file may hold. A part that is not the last one names the
+/// event after which the next one starts.
 pub(crate) async fn export(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -197,42 +208,8 @@ pub(crate) async fn export(
 ) -> Result<Response, Fault> {
     let who = actor(&app, &headers).await?;
     let Query(scope) = query.map_err(|_| INVALID)?;
-    let mut tx = app.db.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
+    let (data, slot) = app.capacity.measured(who.sub, |limit| Box::pin(file(&app, &who, &scope, limit.min(EXPORT))))
         .await?;
-    let (owner, access) = match scope.calendar_id {
-        Some(calendar) => sharing::calendar_access(&app, &mut tx, &who, calendar, false).await?,
-        None => (who.sub, Access::Owner),
-    };
-    if access < Access::Full {
-        return Err(DENIED);
-    }
-    let resources = resources(&mut tx, &who, owner, scope.calendar_id, access, None, None).await?;
-    tx.commit().await?;
-    let mut data = HEADER.to_owned();
-    let mut zones = BTreeMap::<&str, &str>::new();
-    for resource in &resources {
-        for (key, definition) in &resource.timezones {
-            if zones
-                .insert(key, definition)
-                .is_some_and(|existing| existing != definition)
-            {
-                return Err(Fault(
-                    axum::http::StatusCode::CONFLICT,
-                    "CALENDAR_TZ_CONFLICT",
-                    "The calendar contains conflicting timezone definitions.",
-                ));
-            }
-        }
-    }
-    for definition in zones.into_values() {
-        data.push_str(definition);
-    }
-    for item in resources {
-        data.push_str(&item.components);
-    }
-    data.push_str(FOOTER);
     Ok((
         [
             (header::CONTENT_TYPE, "text/calendar; charset=utf-8"),
@@ -242,9 +219,87 @@ pub(crate) async fn export(
             ),
             (header::CACHE_CONTROL, "private, no-store"),
         ],
-        data,
+        capacity::send(data.into_bytes(), slot),
     )
         .into_response())
+}
+
+const EXPORT: usize = 2 * 1024 * 1024;
+const EXPORT_LIMIT: Fault = Fault(
+    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+    "EXPORT_TOO_LARGE",
+    "This calendar does not fit into one file. Export it in parts.",
+);
+
+async fn file(app: &App, who: &Claims, scope: &ExportQuery, limit: usize) -> Result<String, Fault> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    let (owner, access) = match scope.calendar_id {
+        Some(calendar) => sharing::calendar_access(app, &mut tx, who, calendar, false).await?,
+        None => (who.sub, Access::Owner),
+    };
+    if access < Access::Full {
+        return Err(DENIED);
+    }
+    let mut zones = BTreeMap::<String, String>::new();
+    let mut components = String::new();
+    let (mut zone_bytes, mut events, mut exceptions) = (0, 0, 0);
+    let mut last = None;
+    let mut next = None;
+    let selection = Selection { after: scope.after, partial: scope.parts, ..Selection::default() };
+    visit_resources(&mut tx, who, owner, scope.calendar_id, access, &selection, limit, |resource| {
+        let new_zones: usize = resource.timezones.iter().filter(|(key, _)| !zones.contains_key(*key))
+            .map(|(_, definition)| definition.len()).sum();
+        events += 1;
+        exceptions += resource.exceptions;
+        if resource.oversize || components.len() + resource.components.len() + zone_bytes + new_zones > limit
+            || (scope.parts && (events > 2000 || exceptions > 4000))
+        {
+            // The small attempt is followed by one with the whole limit. A part ends before the first event that
+            // does not fit; one event that alone is too large cannot be exported.
+            return match last {
+                Some(last) if limit == EXPORT && scope.parts => {
+                    next = Some(last);
+                    Ok(false)
+                }
+                _ if limit < EXPORT => Err(TOO_LARGE),
+                _ => Err(EXPORT_LIMIT),
+            };
+        }
+        for (key, definition) in resource.timezones {
+            match zones.get(&key) {
+                Some(existing) if *existing != definition => {
+                    return Err(Fault(
+                        axum::http::StatusCode::CONFLICT,
+                        "CALENDAR_TZ_CONFLICT",
+                        "The calendar contains conflicting timezone definitions.",
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    zone_bytes += definition.len();
+                    zones.insert(key, definition);
+                }
+            }
+        }
+        components.push_str(&resource.components);
+        last = Some(resource.id);
+        Ok(true)
+    }).await.map_err(|fault| if fault.1 == RESULT_LIMIT.1 { EXPORT_LIMIT } else { fault })?;
+    tx.commit().await?;
+    let mut data = String::with_capacity(HEADER.len() + zone_bytes + components.len() + 100);
+    data.push_str(HEADER);
+    if let Some(next) = next {
+        data.push_str(&format!("X-FUZZYPEANUT-NEXT:{next}\r\n"));
+    }
+    for definition in zones.into_values() {
+        data.push_str(&definition);
+    }
+    data.push_str(&components);
+    data.push_str(FOOTER);
+    Ok(data)
 }
 
 pub(crate) const HEADER: &str =
@@ -252,133 +307,227 @@ pub(crate) const HEADER: &str =
 pub(crate) const FOOTER: &str = "END:VCALENDAR\r\n";
 
 pub(crate) struct Resource {
+    pub id: Uuid,
     pub name: String,
     pub components: String,
     pub timezones: BTreeMap<String, String>,
+    pub exceptions: usize,
+    /// The event alone is larger than the limit, so `components` and `timezones` are empty.
+    pub oversize: bool,
 }
 
-pub(crate) async fn resources(
+/// The events of a calendar to read. Without a selection, all of them.
+#[derive(Default)]
+pub(crate) struct Selection<'a> {
+    pub range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    pub id: Option<Uuid>,
+    pub names: Option<&'a [String]>,
+    pub after: Option<Uuid>,
+    /// The visitor ends the reading itself, so the number of events and exceptions is not limited here.
+    pub partial: bool,
+}
+
+/// The rows that are held at one time while a calendar is read.
+const BATCH_BYTES: usize = 256 * 1024;
+const BATCH: i64 = 100;
+
+/// Hand over each selected event as iCalendar text, in the order of the event IDs, until `visit` returns false. Only
+/// a small batch of rows and one event's text are held at a time.
+pub(crate) async fn visit_resources(
     db: &mut PgConnection,
     who: &Claims,
     owner: Uuid,
     calendar: Option<Uuid>,
     access: Access,
-    range: Option<(DateTime<Utc>, DateTime<Utc>)>,
-    item: Option<Uuid>,
-) -> Result<Vec<Resource>, Fault> {
-    let events: Vec<Series> = sqlx::query_as(
-        "SELECT e.id, e.revision, e.ical_uid, e.dav_name, e.ical_timezones, e.details,e.recurrence_cutoff,
-                coalesce((SELECT max(changed_at) FROM calendar_event_changes l
-                          WHERE l.organization_id=e.organization_id AND l.event_id=e.id),
-                         '1970-01-01 00:00:00+00'::timestamptz) AS stamp
-         FROM calendar_events e
-         WHERE organization_id=$1 AND owner_id=$2 AND calendar_id IS NOT DISTINCT FROM $3::uuid
-         AND ($4::uuid IS NULL OR id=$4) ORDER BY id LIMIT 2001",
-    )
-    .bind(&who.organization_id)
-    .bind(owner)
-    .bind(calendar)
-    .bind(item)
-    .fetch_all(&mut *db)
-    .await?;
-    if events.len() > 2000 {
-        return Err(RESULT_LIMIT);
-    }
-    let ids = events.iter().map(|e| e.id).collect::<Vec<_>>();
-    let exceptions: Vec<Exception> = sqlx::query_as(
-        "SELECT event_id, occurrence_date, details FROM calendar_event_overrides
-         WHERE organization_id=$1 AND owner_id=$2 AND event_id=ANY($3) ORDER BY event_id, occurrence_date LIMIT 4001",
-    ).bind(&who.organization_id).bind(owner).bind(ids)
-        .fetch_all(&mut *db).await?;
-    if exceptions.len() > 4000 {
-        return Err(RESULT_LIMIT);
-    }
-    let mut by_event = BTreeMap::<Uuid, Vec<Exception>>::new();
-    for exception in exceptions {
-        by_event
-            .entry(exception.event_id)
-            .or_default()
-            .push(exception);
-    }
-    let mut resources = Vec::with_capacity(events.len());
-    let mut bytes = 0;
+    selection: &Selection<'_>,
+    limit: usize,
+    mut visit: impl FnMut(Resource) -> Result<bool, Fault> + Send,
+) -> Result<(), Fault> {
+    let native: Option<Vec<Uuid>> = selection.names.map(|names| {
+        names.iter().filter_map(|name| {
+            let id = name.strip_suffix(".ics")?.parse::<Uuid>().ok()?;
+            (format!("{id}.ics") == *name).then_some(id)
+        }).collect()
+    });
+    let mut after = selection.after.unwrap_or_default();
+    let (mut events, mut exceptions) = (0, 0);
     let mut work = 100_000;
-    for series in events {
-        let mut details = series.details.0.clone();
-        let allowed = details.permitted(who.sub, access);
-        if allowed < Access::Full {
-            continue;
-        }
-        if access != Access::Owner {
-            details.project(allowed, None);
-        }
-        if let Some(cutoff) = series.recurrence_cutoff
-            && !truncate_series(&mut details, cutoff, &mut work)?
+    loop {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
         {
-            continue;
-        }
-        let mut exceptions = by_event.remove(&series.id).unwrap_or_default();
-        if let Some(cutoff) = series.recurrence_cutoff {
-            exceptions.retain(|exception| exception.occurrence_date < cutoff);
-        }
-        if let Some((start, end)) = range
-            && !overlaps(
-                &details,
-                &exceptions,
-                who.sub,
-                access,
-                start,
-                end,
-                &mut work,
-            )?
-        {
-            continue;
-        }
-        let mut zones = BTreeMap::new();
-        keep_zone(&mut zones, &series, &details);
-        let mut master = component(&series, &details, None, series.stamp)?;
-        let mut variants = Vec::new();
-        for exception in exceptions {
-            if series
-                .recurrence_cutoff
-                .is_some_and(|cutoff| exception.occurrence_date >= cutoff)
-            {
-                continue;
-            }
-            match exception.details {
-                Some(Json(mut replacement))
-                    if replacement.permitted(who.sub, access) >= Access::Full =>
-                {
-                    if access != Access::Owner {
-                        replacement.project(access, None);
-                    }
-                    keep_zone(&mut zones, &series, &replacement);
-                    variants.extend(component(
-                        &series,
-                        &replacement,
-                        Some(details.ical_recurrence(exception.occurrence_date, "RECURRENCE-ID")?),
-                        series.stamp,
-                    )?);
-                    variants.push("END:VEVENT".into());
-                }
-                _ => master.push(details.ical_recurrence(exception.occurrence_date, "EXDATE")?),
+            let mut rows = sqlx::query_as::<_, Series>(
+                "SELECT e.id, e.revision, e.ical_uid, e.dav_name, e.ical_timezones, e.details,e.recurrence_cutoff,
+                        coalesce((SELECT max(changed_at) FROM calendar_event_changes l
+                                  WHERE l.organization_id=e.organization_id AND l.event_id=e.id),
+                                 '1970-01-01 00:00:00+00'::timestamptz) AS stamp
+                 FROM calendar_events e
+                 WHERE organization_id=$1 AND owner_id=$2 AND calendar_id IS NOT DISTINCT FROM $3::uuid
+                 AND ($4::uuid IS NULL OR id=$4) AND id > $5
+                 AND ($6::text[] IS NULL OR dav_name=ANY($6) OR (dav_name IS NULL AND id=ANY($7)))
+                 ORDER BY id LIMIT $8",
+            )
+            .bind(&who.organization_id)
+            .bind(owner)
+            .bind(calendar)
+            .bind(selection.id)
+            .bind(after)
+            .bind(selection.names)
+            .bind(&native)
+            .bind(BATCH)
+            .fetch(&mut *db);
+            while bytes < BATCH_BYTES && let Some(series) = rows.try_next().await? {
+                bytes += series.details.weight() + series.ical_timezones.values().map(String::len).sum::<usize>();
+                batch.push(series);
             }
         }
-        master.push("END:VEVENT".into());
-        let mut components = String::new();
-        write_lines(&mut components, master);
-        write_lines(&mut components, variants);
-        bytes += components.len() + zones.values().map(String::len).sum::<usize>();
-        if bytes > 2 * 1024 * 1024 {
+        let Some(last) = batch.last() else { return Ok(()) };
+        after = last.id;
+        events += batch.len();
+        if events > 2000 && !selection.partial {
             return Err(RESULT_LIMIT);
         }
-        resources.push(Resource {
-            name: series.dav_name.unwrap_or_else(|| format!("{}.ics",series.id)),
-            components,
-            timezones: zones,
-        });
+        let ids: Vec<Uuid> = batch.iter().map(|series| series.id).collect();
+        let mut rows = sqlx::query_as::<_, Exception>(
+            "SELECT event_id, occurrence_date, details FROM calendar_event_overrides
+             WHERE organization_id=$1 AND owner_id=$2 AND event_id=ANY($3) ORDER BY event_id, occurrence_date",
+        ).bind(&who.organization_id).bind(owner).bind(ids).fetch(&mut *db);
+        let mut exception = rows.try_next().await?;
+        for series in batch {
+            let mut builder = Builder::new(series, who.sub, access, selection.range, limit, &mut work)?;
+            while let Some(row) = exception.take_if(|row| row.event_id == builder.series.id) {
+                exceptions += 1;
+                if exceptions > 4000 && !selection.partial {
+                    return Err(RESULT_LIMIT);
+                }
+                builder.exception(row)?;
+                exception = rows.try_next().await?;
+            }
+            if let Some(resource) = builder.finish(&mut work)?
+                && !visit(resource)?
+            {
+                return Ok(());
+            }
+        }
     }
-    Ok(resources)
+}
+
+/// The text of one event, built from its exceptions one after the other.
+struct Builder {
+    series: Series,
+    actor: Uuid,
+    access: Access,
+    range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    limit: usize,
+    /// None if the reader may not see the event or no occurrence is left.
+    details: Option<Details>,
+    replaced: HashSet<NaiveDate>,
+    in_range: bool,
+    excluded: String,
+    variants: String,
+    timezones: BTreeMap<String, String>,
+    exceptions: usize,
+    oversize: bool,
+}
+
+impl Builder {
+    fn new(
+        series: Series, actor: Uuid, access: Access, range: Option<(DateTime<Utc>, DateTime<Utc>)>, limit: usize,
+        work: &mut usize,
+    ) -> Result<Self, Fault> {
+        if range.is_some_and(|(start, end)| end <= start || end - start > chrono::TimeDelta::days(94)) {
+            return Err(INVALID);
+        }
+        let mut details = series.details.0.clone();
+        let allowed = details.permitted(actor, access);
+        let mut visible = allowed >= Access::Full;
+        if visible {
+            if access != Access::Owner {
+                details.project(allowed, None);
+            }
+            if let Some(cutoff) = series.recurrence_cutoff {
+                visible = truncate_series(&mut details, cutoff, work)?;
+            }
+        }
+        let mut timezones = BTreeMap::new();
+        if visible {
+            keep_zone(&mut timezones, &series, &details);
+        }
+        Ok(Self {
+            series, actor, access, range, limit, details: visible.then_some(details), replaced: HashSet::new(),
+            in_range: false, excluded: String::new(), variants: String::new(), timezones, exceptions: 0, oversize: false,
+        })
+    }
+
+    fn exception(&mut self, row: Exception) -> Result<(), Fault> {
+        self.exceptions += 1;
+        let Some(details) = &self.details else { return Ok(()) };
+        if self.series.recurrence_cutoff.is_some_and(|cutoff| row.occurrence_date >= cutoff) {
+            return Ok(());
+        }
+        self.replaced.insert(row.occurrence_date);
+        match row.details {
+            Some(Json(mut replacement)) if replacement.permitted(self.actor, self.access) >= Access::Full => {
+                self.in_range |= self.range.is_some_and(|(start, end)| fits(&replacement, start, end));
+                if self.access != Access::Owner {
+                    replacement.project(self.access, None);
+                }
+                if !self.oversize {
+                    keep_zone(&mut self.timezones, &self.series, &replacement);
+                    let mut lines = component(
+                        &self.series,
+                        &replacement,
+                        Some(details.ical_recurrence(row.occurrence_date, "RECURRENCE-ID")?),
+                        self.series.stamp,
+                    )?;
+                    lines.push("END:VEVENT".into());
+                    write_lines(&mut self.variants, lines);
+                }
+            }
+            _ => write_lines(&mut self.excluded, [details.ical_recurrence(row.occurrence_date, "EXDATE")?]),
+        }
+        if self.size() > self.limit {
+            self.oversize = true;
+            self.variants = String::new();
+            self.timezones = BTreeMap::new();
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> usize {
+        self.excluded.len() + self.variants.len() + self.timezones.values().map(String::len).sum::<usize>()
+    }
+
+    fn finish(mut self, work: &mut usize) -> Result<Option<Resource>, Fault> {
+        let Some(details) = &self.details else { return Ok(None) };
+        if let Some((start, end)) = self.range
+            && !self.in_range
+            && !overlaps(details, &self.replaced, start, end, work)?
+        {
+            return Ok(None);
+        }
+        let mut components = String::new();
+        if !self.oversize {
+            write_lines(&mut components, component(&self.series, details, None, self.series.stamp)?);
+            components.push_str(&self.excluded);
+            components.push_str("END:VEVENT\r\n");
+            components.push_str(&self.variants);
+            let zones: usize = self.timezones.values().map(String::len).sum();
+            if components.len() + zones > self.limit {
+                self.oversize = true;
+                components = String::new();
+                self.timezones = BTreeMap::new();
+            }
+        }
+        Ok(Some(Resource {
+            id: self.series.id,
+            name: self.series.dav_name.unwrap_or_else(|| format!("{}.ics", self.series.id)),
+            components,
+            timezones: self.timezones,
+            exceptions: self.exceptions,
+            oversize: self.oversize,
+        }))
+    }
 }
 
 fn keep_zone(zones: &mut BTreeMap<String, String>, series: &Series, details: &Details) {
@@ -389,49 +538,34 @@ fn keep_zone(zones: &mut BTreeMap<String, String>, series: &Series, details: &De
     }
 }
 
+fn fits(event: &Details, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    event.time_bounds().is_ok_and(|bounds| match bounds {
+        Bounds::Timed(left, right) => left < end && right > start,
+        Bounds::AllDay(left, right) => {
+            (left < end.date_naive()
+                || (left == end.date_naive() && end.time() != chrono::NaiveTime::MIN))
+                && right > start.date_naive()
+        }
+    })
+}
+
 fn overlaps(
     details: &Details,
-    exceptions: &[Exception],
-    actor: Uuid,
-    access: Access,
+    replaced: &HashSet<NaiveDate>,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
     work: &mut usize,
 ) -> Result<bool, Fault> {
-    if end <= start || end - start > chrono::TimeDelta::days(94) {
-        return Err(INVALID);
-    }
-    let fits = |event: &Details| {
-        event.time_bounds().is_ok_and(|bounds| match bounds {
-            Bounds::Timed(left, right) => left < end && right > start,
-            Bounds::AllDay(left, right) => {
-                (left < end.date_naive()
-                    || (left == end.date_naive() && end.time() != chrono::NaiveTime::MIN))
-                    && right > start.date_naive()
-            }
-        })
-    };
-    if exceptions
-        .iter()
-        .filter_map(|exception| exception.details.as_ref())
-        .any(|details| details.permitted(actor, access) >= Access::Full && fits(details))
-    {
-        return Ok(true);
-    }
     let Some(rule) = &details.repeat else {
-        return Ok(fits(details));
+        return Ok(fits(details, start, end));
     };
-    let replaced: std::collections::HashSet<_> = exceptions
-        .iter()
-        .map(|exception| exception.occurrence_date)
-        .collect();
     let through = end.date_naive().succ_opt().ok_or(INVALID)?;
     let mut found = false;
     rule.visit(details.date(), through, work, |date, _| {
         if let Ok(event) = details.on_date(date)
             && event.time_bounds().is_ok()
         {
-            found |= !replaced.contains(&date) && fits(&event);
+            found |= !replaced.contains(&date) && fits(&event, start, end);
             true
         } else {
             false

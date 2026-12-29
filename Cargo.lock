@@ -452,6 +452,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chrono-tz",
+ "futures-util",
  "fuzzypeanut-sdk",
  "ical",
  "quick-xml",

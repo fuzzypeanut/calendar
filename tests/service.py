@@ -1293,6 +1293,12 @@ def hostile():
             response = urlopen(Request(url, data=body, method=method, headers=headers), context=tls, timeout=90)
         except HTTPError as error:
             response = error
+        except URLError as error:
+            # Calendar refuses a body above its limit without reading it, which can end the transfer before the answer
+            # is read. run-service.sh checks that Calendar is still running.
+            if method != "PUT" or not isinstance(error.reason, (BrokenPipeError, ConnectionResetError)):
+                raise
+            return kind, 413
         with response:
             response.read()
             return kind, response.status

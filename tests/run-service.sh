@@ -40,6 +40,7 @@ target=()
 fixture() {
     local script=service
     if [[ "$1" == booking ]]; then script=resource_booking; shift; fi
+    if [[ "$1" == capacity ]]; then script=capacity; shift; fi
     docker run --rm --network "$network" --user 999:999 "${target[@]}" -v "$root/client:/fixture" \
         -v "$PWD/tests:/tests:ro" "$python" python -B "/tests/$script.py" "$@"
 }
@@ -236,6 +237,7 @@ SQL
             fixture subscriptions
             source tests/subscription-access.sh
         fi
+        if [[ "${CALENDAR_LIMIT_TEST:-0}" == 1 ]]; then source tests/capacity.sh; fi
         if [[ "${CALENDAR_DAV_TEST:-0}" == 1 ]]; then
             fixture caldav
             fixture caldav-shared

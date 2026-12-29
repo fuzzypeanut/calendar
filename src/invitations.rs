@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use sqlx::types::Json as DbJson;
 use uuid::Uuid;
 
-use crate::{App, DENIED, Fault, INVALID, actor, event::Details, routes};
+use crate::{App, DENIED, Fault, INVALID, actor, capacity, event::Details, routes};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -45,8 +45,9 @@ pub(crate) async fn list(
             "emailDelivery": "unavailable"
         })));
     }
+    let _slot = app.capacity.enter(who.sub, capacity::Lane::Small).await?;
     let rows: Vec<(Uuid, i64, DbJson<Details>, String)> = sqlx::query_as(
-        "SELECT e.id,e.revision,e.details,coalesce(r.response,'awaitingResponse') FROM calendar_events e
+        "SELECT e.id,e.revision,e.details || '{\"description\":\"\",\"location\":\"\"}',coalesce(r.response,'awaitingResponse') FROM calendar_events e
          LEFT JOIN calendar_invitation_responses r ON r.organization_id=e.organization_id AND r.owner_id=e.owner_id
              AND r.event_id=e.id AND r.attendee_id=$2 AND r.event_revision=e.revision
          WHERE e.organization_id=$1 AND e.owner_id<>$2 AND e.details ? 'attendees'

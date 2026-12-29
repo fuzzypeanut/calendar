@@ -22,6 +22,8 @@
     overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
   } from './dates'
 
+  import { readEvents } from './range'
+
   type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean; locked?: boolean; source?: 'server' | 'organization'; unsaved?: boolean}
 
   type Scope = 'series' | 'occurrence' | 'following'
@@ -177,10 +179,7 @@
     const dayBefore = addDays(day, -1)
     const end = addDays(day, 8)
     const refresh = new AbortController()
-    const query = new URLSearchParams({
-      start: midnight(dayBefore).toISOString(), end: midnight(end).toISOString(), startDate: dayBefore, endDate: end
-    })
-    context.request<Event[]>('/events?' + query, {signal:refresh.signal}).then(events => {
+    readEvents<Event>(context.request, dayBefore, end, '', refresh.signal).then(({events}) => {
       if (!refresh.signal.aborted) reminderEntries = events.filter(event => event.details.reminders?.length)
     }).catch(() => { if (!refresh.signal.aborted) reminderEntries = [] })
     return () => refresh.abort()
@@ -242,20 +241,35 @@
     exportBusy = true
     exportError = ''
     try {
-      const query = exportCalendar ? '?' + new URLSearchParams({calendarId:exportCalendar}) : ''
-      const response = await fetch('/api/v1/plugins/org.fuzzypeanut.calendar/export' + query, {
-        headers:{'X-FP-Organization': context.organization}, credentials:'same-origin',
-        redirect:'error', cache:'no-store', signal:context.signal
-      })
-      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/calendar')) {
-        throw new Error('Export failed')
+      // A calendar that does not fit into one file arrives in parts. Each part is a complete file.
+      const parts: Blob[] = []
+      let after: string | undefined
+      do {
+        const query = new URLSearchParams({parts:'true'})
+        if (exportCalendar) query.set('calendarId', exportCalendar)
+        if (after) query.set('after', after)
+        const response = await fetch('/api/v1/plugins/org.fuzzypeanut.calendar/export?' + query, {
+          headers:{'X-FP-Organization': context.organization}, credentials:'same-origin',
+          redirect:'error', cache:'no-store', signal:context.signal
+        })
+        if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/calendar')) {
+          throw new Error('Export failed')
+        }
+        const part = await response.blob()
+        parts.push(part)
+        const next = (await part.slice(0, 512).text()).match(/^X-FUZZYPEANUT-NEXT:([0-9a-f-]{36})\r$/m)?.[1]
+        if (next && next === after) throw new Error('Export failed')
+        after = next
+      } while (after)
+      for (const [index, part] of parts.entries()) {
+        const url = URL.createObjectURL(part)
+        const link = document.createElement('a')
+        link.href = url
+        link.download = parts.length === 1 ? 'calendar.ics' : 'calendar-' + (index + 1) + '-of-' + parts.length + '.ics'
+        link.click()
+        setTimeout(() => URL.revokeObjectURL(url), 1000)
+        await new Promise(resolve => setTimeout(resolve, 200))
       }
-      const url = URL.createObjectURL(await response.blob())
-      const link = document.createElement('a')
-      link.href = url
-      link.download = 'calendar.ics'
-      link.click()
-      setTimeout(() => URL.revokeObjectURL(url), 1000)
       exportOpen = false
     } catch {
       exportError = 'The calendar could not be exported. Check your access and try again.'
@@ -268,6 +282,7 @@
   let visibleDays = $derived(days(range.start, range.count))
   let miniDays = $derived(days(weekStart(monthStart(selected)), 42))
   let entries = $state<Event[]>([])
+  let missingDays = $state<string[]>([])
   let reservations = $state<Reservation[]>([])
   let booking = $state<Reservation>()
   let bookingOpen = $state(false)
@@ -325,19 +340,20 @@
     const { start, end } = range
     void revision
     const filter = search.trim()
-    let current = true
+    const reading = new AbortController()
     loading = true
     error = ''
     entries = []
-    const query = new URLSearchParams({
-      start: midnight(start).toISOString(), end: midnight(end).toISOString(), startDate: start, endDate: end
-    })
-    if (filter) query.set('q', filter)
-    context.request<Event[]>('/events?' + query).then(
-      result => { if (current) entries = result },
-      failure => { if (current) error = message(failure) }
-    ).finally(() => { if (current) loading = false })
-    return () => { current = false }
+    missingDays = []
+    readEvents<Event>(context.request, start, end, filter, reading.signal).then(
+      result => {
+        if (reading.signal.aborted) return
+        entries = result.events
+        missingDays = result.missing
+      },
+      failure => { if (!reading.signal.aborted) error = message(failure) }
+    ).finally(() => { if (!reading.signal.aborted) loading = false })
+    return () => reading.abort()
   })
 
   $effect(() => {
@@ -716,6 +732,9 @@
       <div class="mobile-create">{@render newEvent()}</div>
     </header>
     {#if error}<div role="alert" class="fp-status error" data-kind="error">{error} <Button onclick={() => revision++}>Reload</Button></div>{/if}
+    {#if missingDays.length}<p role="alert" class="fp-status" data-kind="error">
+      Events that are too large to show together are missing on {missingDays.join(', ')}. Search for an event to see it.
+    </p>{/if}
     {#if reservationError}<div role="alert" class="fp-status" data-kind="error">
       Reservations could not be loaded. <Button onclick={() => revision++}>Reload reservations</Button>
     </div>{/if}

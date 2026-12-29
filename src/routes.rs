@@ -5,8 +5,10 @@ use axum::{
     body::Bytes,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
+    response::Response,
 };
 use chrono::{DateTime, NaiveDate, Utc};
+use futures_util::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, types::Json as DbJson};
@@ -14,6 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     App, Fault, INVALID, UNAVAILABLE, actor,
+    capacity::{self, Room},
     event::{Bounds, Details, InvalidEvent, Visibility},
     sharing::{self, Access},
 };
@@ -75,10 +78,14 @@ pub(crate) async fn list(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     query: Result<Query<Range>, axum::extract::rejection::QueryRejection>,
-) -> Result<Json<Vec<Event>>, Fault> {
+) -> Result<Response, Fault> {
     let who = actor(&app, &headers).await?;
     let Query(range) = query.map_err(|_| INVALID)?;
-    Ok(Json(visible_range(&app, &who, range).await?))
+    let (answer, slot) = app.capacity.measured(who.sub, |limit| {
+        let (app, who, range) = (&app, &who, &range);
+        Box::pin(async move { capacity::json(&visible_range(app, who, range, limit).await?, limit) })
+    }).await?;
+    Ok(capacity::json_response(answer, slot))
 }
 
 #[derive(Serialize)]
@@ -98,14 +105,22 @@ pub(crate) async fn availability(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     query: Result<Query<Range>, axum::extract::rejection::QueryRejection>,
-) -> Result<Json<Vec<BusySlot>>, Fault> {
+) -> Result<Response, Fault> {
     let who = actor(&app, &headers).await?;
     let Query(range) = query.map_err(|_| INVALID)?;
     if range.q.is_some() {
         return Err(INVALID);
     }
+    let (answer, slot) = app.capacity.measured(who.sub, |limit| {
+        let (app, who, range) = (&app, &who, &range);
+        Box::pin(async move { capacity::json(&busy(app, who, range, limit).await?, limit) })
+    }).await?;
+    Ok(capacity::json_response(answer, slot))
+}
+
+async fn busy(app: &App, who: &crate::Claims, range: &Range, limit: usize) -> Result<Vec<BusySlot>, Fault> {
     let personal = range.calendar_id.is_none().then_some((range.start, range.end));
-    let events = visible_range(&app, &who, range).await?;
+    let events = visible_range(app, who, range, limit).await?;
     let mut intervals = Vec::new();
     for event in events {
         if matches!(event.details.availability, crate::event::Availability::Free) {
@@ -129,13 +144,14 @@ pub(crate) async fn availability(
         if intervals.len() + booked.len() > 2000 { return Err(RESULT_LIMIT); }
         intervals.extend(booked.into_iter().map(|(start, end)| BusySlot::Timed {start, end}));
     }
-    Ok(Json(intervals))
+    Ok(intervals)
 }
 
 async fn visible_range(
     app: &App,
     who: &crate::Claims,
-    range: Range,
+    range: &Range,
+    limit: usize,
 ) -> Result<Vec<Event>, Fault> {
     if range
         .q
@@ -151,6 +167,7 @@ async fn visible_range(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx).await?;
     let mut work = 100_000;
+    let mut room = Room::new(limit);
     let grants = if let Some(calendar) = range.calendar_id {
         let (owner_id, access) = sharing::calendar_access(app, &mut tx, who, calendar, false).await?;
         vec![sharing::Grant { owner_id, calendar_id: calendar, access: access as i16 + 1 }]
@@ -158,7 +175,7 @@ async fn visible_range(
         sharing::received(app, &mut tx, who).await?
     };
     let mut events = if range.calendar_id.is_none() {
-        read_range(&mut tx, &who, who.sub, None, &range, &mut work).await?
+        read_range(&mut tx, who, who.sub, None, range, &mut work, &mut room).await?
     } else {
         Vec::new()
     };
@@ -166,11 +183,12 @@ async fn visible_range(
         let access = Access::from_value(grant.access)?;
         let mut shared = read_range(
             &mut tx,
-            &who,
+            who,
             grant.owner_id,
             Some(grant.calendar_id),
-            &range,
+            range,
             &mut work,
+            &mut room,
         )
         .await?;
         if grant.owner_id == who.sub {
@@ -231,18 +249,26 @@ async fn read_range(
     calendar: Option<Uuid>,
     range: &Range,
     work: &mut usize,
+    room: &mut Room,
 ) -> Result<Vec<Event>, Fault> {
-    let mut events = sqlx::query_as(
+    // Read row by row, so that a limit ends the reading before the rest is held in memory.
+    let mut rows = sqlx::query_as::<_, Event>(
         "SELECT id, revision, details, lower(timed) AS start, upper(timed) AS end, true AS editable
          FROM calendar_events WHERE organization_id = $1 AND owner_id = $2 AND NOT (details ? 'repeat')
          AND (timed && tstzrange($3, $4, '[)') OR all_day && daterange($5, $6, '[)'))
          AND ($7::uuid IS NULL OR calendar_id=$7) LIMIT 2001",
     ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
-     .bind(range.start_date).bind(range.end_date).bind(calendar).fetch_all(&mut *tx).await?;
-    if events.len() > 2000 {
-        return Err(RESULT_LIMIT);
+     .bind(range.start_date).bind(range.end_date).bind(calendar).fetch(&mut *tx);
+    let mut events = Vec::new();
+    while let Some(event) = rows.try_next().await? {
+        if events.len() == 2000 {
+            return Err(RESULT_LIMIT);
+        }
+        room.take(event.details.weight())?;
+        events.push(event);
     }
-    crate::series::append_occurrences(tx, who, owner, calendar, range, work, &mut events).await?;
+    drop(rows);
+    crate::series::append_occurrences(tx, who, owner, calendar, range, work, room, &mut events).await?;
     Ok(events)
 }
 

@@ -108,7 +108,22 @@ or UTC. CalDAV and subscriptions still require IANA names or UTC.
 **Export calendar** downloads one personal or named calendar. Named exports
 require full access and apply the current event visibility rules to every
 series and exception. Shared exports omit attendee and reminder details.
-An export is bounded to 2 MiB, 2,000 events and 4,000 exceptions.
+One file is bounded to 2 MiB, 2,000 events and 4,000 exceptions. The page
+downloads a larger calendar as several complete files. A single event that
+is larger than one file cannot be exported.
+
+## Limits on expensive answers
+
+Calendar builds event lists, exports, CalDAV answers and imports within a
+fixed share of its memory. An answer may use 4 MiB. Only a few expensive
+answers are built at the same time, and one member cannot occupy all of
+these places. A request that finds no place within 5 seconds is refused with
+`503`, `CALENDAR_BUSY` and `Retry-After`.
+
+No event is left out silently. A list of events that is too large is refused
+with `ANSWER_TOO_LARGE`. The page then asks for fewer days at a time and
+names a day it cannot show. A CalDAV report names each event that did not fit
+with the status `507`, so the device can ask for it again.
 
 ## Subscription inputs
 

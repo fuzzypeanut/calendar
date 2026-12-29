@@ -1,6 +1,7 @@
 mod audit;
 mod booking;
 mod calendars;
+mod capacity;
 mod dav;
 mod event;
 mod invitations;
@@ -63,6 +64,7 @@ struct App {
     readiness: Arc<Ed25519KeyPair>,
     access: ApplicationAccess,
     subscriptions: subscriptions::Policy,
+    capacity: capacity::Capacity,
 }
 
 #[derive(Deserialize)]
@@ -100,11 +102,15 @@ const UNAVAILABLE: Fault = Fault(
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        (
+        let mut response = (
             self.0,
             Json(json!({"code":self.1,"message":self.2,"requestId":Uuid::new_v4()})),
         )
-            .into_response()
+            .into_response();
+        if self.1 == capacity::BUSY.1 {
+            response.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
+        }
+        response
     }
 }
 impl From<sqlx::Error> for Fault {
@@ -275,6 +281,7 @@ async fn main() -> Result<()> {
         readiness: readiness_key,
         access,
         subscriptions: subscriptions::Policy::load()?,
+        capacity: capacity::Capacity::new(),
     });
     tokio::spawn(subscriptions::run(state.clone()));
     let app = Router::new()

@@ -593,7 +593,7 @@ use crate::{
     routes::{REPLAY, STALE, checked_bounds, request_id},
     sharing::{self, Access},
 };
-use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use axum::{Json, body::Body, extract::State, http::{HeaderMap, header}};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use sqlx::{PgConnection, postgres::types::PgRange, types::Json as DbJson};
@@ -676,10 +676,14 @@ pub(crate) async fn matching(
 pub(crate) async fn preview(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    body: Result<Json<Preview>, axum::extract::rejection::JsonRejection>,
+    body: Body,
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
-    let Json(payload) = body.map_err(|_| INVALID)?;
+    if !headers.get(header::CONTENT_TYPE).is_some_and(|value| value.as_bytes().starts_with(b"application/json")) {
+        return Err(INVALID);
+    }
+    let (bytes, _slot) = app.capacity.receive(who.sub, &headers, body).await?;
+    let payload: Preview = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     let events = parse(&payload.ics, Source::File)?;
     let mut db = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
@@ -714,10 +718,11 @@ pub(crate) fn stored_bounds(details: &Details) -> Result<StoredBounds, Fault> {
 pub(crate) async fn commit(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
-    bytes: Bytes,
+    body: Body,
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
     let key = request_id(&headers)?;
+    let (bytes, _slot) = app.capacity.receive(who.sub, &headers, body).await?;
     let digest = Sha256::digest(&bytes);
     let payload: Commit = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
     let events = parse(&payload.ics, Source::File)?;

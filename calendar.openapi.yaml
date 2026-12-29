@@ -228,12 +228,14 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/export:
     get:
       operationId: exportCalendar
-      description: Download the current personal calendar or one authorized selected calendar. Requires full event detail access. Private event data and attendees of shared calendars are excluded according to effective permissions.
+      description: Download the current personal calendar or one authorized selected calendar. Requires full event detail access. Private event data and attendees of shared calendars are excluded according to effective permissions. A calendar that exceeds the limits answers 422 EXPORT_TOO_LARGE, or, with parts=true, one part at a time.
       parameters:
         - { name: calendarId, in: query, schema: { type: string, format: uuid } }
+        - { name: parts, in: query, description: Accept a part of the calendar., schema: { type: boolean, default: false } }
+        - { name: after, in: query, description: Continue after this event. Use the X-FUZZYPEANUT-NEXT value of the previous part., schema: { type: string, format: uuid } }
       responses:
         '200':
-          description: iCalendar attachment. Limits are 2000 events, 4000 exceptions and 2 MiB.
+          description: iCalendar attachment. Limits are 2000 events, 4000 exceptions and 2 MiB. A part that is not the last one has the property X-FUZZYPEANUT-NEXT.
           content:
             text/calendar:
               schema: { type: string }
@@ -400,7 +402,7 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/events:
     get:
       operationId: listEvents
-      description: List overlapping owned and shared events for the delegated actor and organization. Project fields before applying search. Dates and instants use half-open ranges. Limit 2000 events, 93 dates and 94 elapsed days.
+      description: List overlapping owned and shared events for the delegated actor and organization. Project fields before applying search. Dates and instants use half-open ranges. Limit 2000 events, 93 dates and 94 elapsed days. An answer larger than 4 MiB is refused with 422 ANSWER_TOO_LARGE, never shortened. Ask for fewer days.
       parameters:
         - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
@@ -482,7 +484,7 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/availability:
     get:
       operationId: listBusyIntervals
-      description: Bounded busy intervals visible to the actor. Carries no titles, descriptions, locations or identifiers.
+      description: Bounded busy intervals visible to the actor. Carries no titles, descriptions, locations or identifiers. A range whose events are too large to read together is refused with 422 ANSWER_TOO_LARGE. Ask for fewer days.
       parameters:
         - { name: calendarId, in: query, schema: { type: string, format: uuid } }
         - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
