@@ -36,6 +36,22 @@ access_policy current
 refreshed_after "$(clock)" 30 || { echo 'FAIL the subscription was never refreshed'; docker logs --tail 20 "$project-api"; exit 1; }
 events=$(calendar_sql <<<"SELECT count(*) FROM calendar_events e JOIN calendar_subscriptions s USING (organization_id,owner_id,calendar_id) WHERE owner_id='$owner'")
 
+# Too much or too slowly: the refresh fails and the last calendar stays.
+for feed in large endless stalled; do
+    before=$(row refreshed_at)
+    calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/$feed.ics',fence=NULL,next_refresh=now(),last_error=NULL WHERE owner_id='$owner'"
+    for _ in $(seq 1 40); do [[ "$(row 'last_error IS NOT NULL')" != t ]] || break; sleep 1; done
+    expect "the refresh from the $feed feed" "$(row last_error)" downloadFailed
+    expect "the last good refresh after the $feed feed" "$(row refreshed_at)" "$before"
+    expect "the calendar after the $feed feed" \
+        "$(calendar_sql <<<"SELECT count(*) FROM calendar_events e JOIN calendar_subscriptions s USING (organization_id,owner_id,calendar_id) WHERE owner_id='$owner'")" "$events"
+done
+sent=$(docker logs "$project-feed" 2>&1 | awk '$1=="SENT" && $2=="/endless.ics" {print $3}')
+[[ "$sent" =~ ^[0-9]+$ ]] && ((sent < 16 * 1024 * 1024)) || { echo "FAIL the endless feed sent '$sent' bytes"; exit 1; }
+calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/calendar.ics' WHERE owner_id='$owner'"
+refreshed_after "$(clock)" 40 || { echo 'FAIL no refresh after the bad feeds'; exit 1; }
+echo "PASS an oversized feed, announced or not ($sent of 67108864 bytes sent), and one slower than 12 seconds fail, and the last calendar stays"
+
 withdraw() { case $1 in
     account) fixture subscription-access disable; docker restart -t 1 "$project-identity" >/dev/null ;;
     *) access_policy "$1" ;;
@@ -150,20 +166,6 @@ refreshed_after "$at" 40 || { echo 'FAIL 150 owners without access kept the owne
 expect 'owners without access' "$(calendar_sql <<<"SELECT count(*), count(denied_at), count(refreshed_at) FROM calendar_subscriptions WHERE owner_id<>'$owner'")" '150|150|0'
 calendar_sql <<<"DELETE FROM calendar_subscriptions WHERE owner_id<>'$owner'; DELETE FROM calendars WHERE name='Stranger'"
 echo 'PASS more than 100 owners without access are all denied and do not hold up the others'
-
-# Too much or too slowly: the refresh fails and the last calendar stays.
-for feed in large endless stalled; do
-    before=$(row refreshed_at)
-    calendar_sql <<<"UPDATE calendar_subscriptions SET source='https://fp-client:10443/$feed.ics',fence=NULL,next_refresh=now(),last_error=NULL WHERE owner_id='$owner'"
-    for _ in $(seq 1 40); do [[ "$(row 'last_error IS NOT NULL')" != t ]] || break; sleep 1; done
-    expect "the refresh from the $feed feed" "$(row last_error)" downloadFailed
-    expect "the last good refresh after the $feed feed" "$(row refreshed_at)" "$before"
-    expect "the calendar after the $feed feed" \
-        "$(calendar_sql <<<"SELECT count(*) FROM calendar_events e JOIN calendar_subscriptions s USING (organization_id,owner_id,calendar_id) WHERE owner_id='$owner'")" "$events"
-done
-sent=$(docker logs "$project-feed" 2>&1 | awk '$1=="SENT" && $2=="/endless.ics" {print $3}')
-[[ "$sent" =~ ^[0-9]+$ ]] && ((sent < 16 * 1024 * 1024)) || { echo "FAIL the endless feed sent '$sent' bytes"; exit 1; }
-echo "PASS an oversized feed, announced or not ($sent of 67108864 bytes sent), and one slower than 12 seconds fail, and the last calendar stays"
 
 fixture subscription-access remove
 docker rm -f "$project-second" >/dev/null
