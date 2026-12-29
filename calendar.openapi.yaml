@@ -197,7 +197,7 @@ paths:
                   else: { required: [resourceRevision, schedule] }
       responses:
         '200': { $ref: '#/components/responses/BookingChange' }
-        '409': { description: A slot is busy or this request key was used for a different change. }
+        '409': { description: 'A slot is busy, this request key was used for a different change, or the actor has 500 upcoming reservations (BOOKING_LIMIT).' }
         '412': { description: The resource or reservation revision is stale or unavailable to this actor. }
         '422': { description: A slot violates the policy or falls into a gap in the time zone. }
         default: { $ref: '#/components/responses/Error' }
@@ -326,7 +326,7 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/import:
     post:
       operationId: commitCalendarImport
-      description: Commit an explicit choice per file UID atomically. Replacements require the preview revision and preserve existing event privacy.
+      description: Commit an explicit choice per file UID atomically. Replacements require the preview revision and preserve existing event privacy. An import that would exceed what a calendar or its owner may hold is refused as a whole with 409 EVENT_LIMIT or EXCEPTION_LIMIT.
       parameters:
         - { name: Idempotency-Key, in: header, required: true, schema: { type: string, format: uuid } }
       requestBody:
@@ -449,7 +449,8 @@ paths:
                 properties:
                   id: { type: string, format: uuid }
                   revision: { type: integer, minimum: 1 }
-        '409': { $ref: '#/components/responses/Error' }
+        '409':
+          description: Reused request ID, or no room (EVENT_LIMIT, EXCEPTION_LIMIT). A calendar holds 10000 events and 20000 changed occurrences, its owner 20000 and 40000 in all calendars. The body is the standard error envelope.
         '412': { $ref: '#/components/responses/Error' }
         '428': { $ref: '#/components/responses/Error' }
         default: { $ref: '#/components/responses/Error' }

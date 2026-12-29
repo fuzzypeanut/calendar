@@ -93,6 +93,7 @@
     RESOURCE_BUSY: 'Already reserved for at least one of those times. Choose a different time.',
     RESOURCE_NAME_TAKEN: 'A resource with that name already exists.',
     RESOURCE_LIMIT: 'The resource directory is full.',
+    BOOKING_LIMIT: 'You have 500 upcoming reservations. Cancel one that you no longer need.',
     RESOURCE_UNAVAILABLE: 'This resource is closed. Existing reservations can still be cancelled.',
     STALE_RESERVATION: 'The resource or reservation changed. Close this window and reopen it to refresh.',
     BOOKING_POLICY: 'Choose a future time within the booking limits. A series that has started can only be cancelled.',

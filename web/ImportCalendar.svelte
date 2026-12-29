@@ -2,6 +2,7 @@
   import Button from '../../design-system/src/Button.svelte'
   import Dialog from '../../design-system/src/Dialog.svelte'
   import type {Calendar} from './dates'
+  import {explain} from './faults'
   import type {Context} from './main'
 
   type Item = {uid:string; title:string; date:string; exceptions:number; existing:{revision:number; title:string}|null}
@@ -88,7 +89,7 @@
       choices = Object.fromEntries(result.items.filter(item => item.existing).map(item => [item.uid,'skip']))
       requestId = crypto.randomUUID()
     } catch (failure) {
-      error = failure instanceof Error ? failure.message : 'The calendar could not be previewed.'
+      error = explain(failure, 'The calendar could not be previewed.')
     } finally {
       busy = false
     }
@@ -109,7 +110,7 @@
       changed()
       open = false
     } catch (failure) {
-      error = failure instanceof Error ? failure.message : 'The calendar could not be imported.'
+      error = explain(failure, 'The calendar could not be imported.')
     } finally {
       busy = false
     }

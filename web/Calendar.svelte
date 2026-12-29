@@ -23,6 +23,7 @@
     overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Omissions, type Reservation, type View
   } from './dates'
 
+  import { explain } from './faults'
   import { readEvents } from './range'
 
   type Preferences = {start: number; end: number; showTime: boolean; inherited?: boolean; locked?: boolean; source?: 'server' | 'organization'; unsaved?: boolean}
@@ -451,7 +452,7 @@
   })
 
   function message(failure: unknown) {
-    return failure instanceof Error ? failure.message : 'Calendar could not complete the request.'
+    return explain(failure, 'Calendar could not complete the request.')
   }
 
   function navigate(direction: number) {

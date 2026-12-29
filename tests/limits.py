@@ -1,9 +1,11 @@
 """What one member stores or shares must not cost another member their own view. Run by run-service.sh."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 import json
 import sys
 from uuid import uuid4
 
-from service import ACTOR, DETAILS, ORG, OTHER, RANGE, ROOT, request, write
+from service import ACTOR, DETAILS, ORG, OTHER, RANGE, ROOT, dav, request, vevent, write
 
 NAMED = RANGE + "&omitted=true"
 
@@ -116,6 +118,91 @@ def invitations():
     print("PASS invitations are read by date in pages of 100, and past ones do not count")
 
 
+def add(calendar_id=None, title="Counted", expected=200, actor=OTHER, **details):
+    return request(dict(operation="create", details={**DETAILS, "title": title, "calendarId": calendar_id, **details}),
+                   actor=actor, expected=expected)
+
+
+def stored_prepare():
+    for name in ("full-calendar", "second-calendar"):
+        entry = dict(id=str(uuid4()), name=name, color="#23716c")
+        request(entry, path="calendars", key=entry["id"], actor=OTHER)
+        write(name, entry["id"])
+    series = add((ROOT / "second-calendar").read_text(), title="Counted series",
+                 repeat=dict(frequency="daily", interval=1, end=dict(kind="count", count=20)))
+    write("counted-series", series["id"])
+
+
+def stored_calendar():
+    """The calendar holds 9,995 events. Its limit is 10,000."""
+    full = (ROOT / "full-calendar").read_text()
+    with ThreadPoolExecutor(8) as pool:
+        answers = list(pool.map(lambda _: add(full, expected=(200, 409)), range(8)))
+    made = [answer for answer in answers if "id" in answer]
+    assert len(made) == 5 and {answer["code"] for answer in answers if "id" not in answer} == {"EVENT_LIMIT"}, answers
+    # Other calendars have room, but nothing moves from there into the full one.
+    elsewhere = add()
+    moved = dict(operation="update", id=elsewhere["id"], revision=1, details={**DETAILS, "calendarId": full})
+    assert request(moved, revision=1, actor=OTHER, expected=409)["code"] == "EVENT_LIMIT"
+    # An import is refused as a whole, and a device learns that there is no room.
+    ics = (vevent("import-1@example.test", "One").removesuffix(b"END:VCALENDAR\r\n")
+           + vevent("import-2@example.test", "Two").split(b"VERSION:2.0\r\n")[1]).decode()
+    decisions = {f"import-{n}@example.test": dict(action="create") for n in (1, 2)}
+    imported = dict(ics=ics, calendarId=full, decisions=decisions)
+    request(dict(operation="delete", id=made[0]["id"], revision=1), revision=1, actor=OTHER)
+    assert request(imported, path="import", actor=OTHER, expected=409)["code"] == "EVENT_LIMIT"
+    path = f"calendars/{full}/"
+    device = dict(actor=OTHER, books=(full,), method="PUT", headers={"If-None-Match": "*"})
+    dav(path + "first.ics", body=vevent("device-1@example.test", "First"), expected=201, **device)
+    dav(path + "second.ics", body=vevent("device-2@example.test", "Second"), expected=507, **device)
+    # What is there can be changed and deleted, and then there is room again.
+    changed = dict(operation="update", id=made[1]["id"], revision=1, details={**DETAILS, "title": "Changed", "calendarId": full})
+    request(changed, revision=1, actor=OTHER)
+    for event, revision in ((made[1], 2), (made[2], 1)):
+        request(dict(operation="delete", id=event["id"], revision=revision), revision=revision, actor=OTHER)
+    assert request(imported, path="import", actor=OTHER) == dict(applied=2)
+    add(full, expected=409)
+    print("PASS a calendar takes 10,000 events and no more, also from concurrent writers, imports and devices")
+
+
+def stored_member():
+    """Both calendars hold 10,000 events, and the personal calendar holds a few."""
+    assert add(expected=409)["code"] == "EVENT_LIMIT"
+    # What is above the limit stays readable.
+    assert {"Counted", "My own event"} <= titles(request(actor=OTHER))
+    print("PASS a member holds 20,000 events in all calendars together, and keeps what is above it")
+
+
+def stored_exceptions():
+    """20,000 occurrences of the second calendar are cancelled."""
+    second, series = (ROOT / "second-calendar").read_text(), (ROOT / "counted-series").read_text()
+    change = dict(operation="update", id=series, revision=1, scope="occurrence", occurrence="2026-12-10",
+                  details={**DETAILS, "title": "Changed", "calendarId": second})
+    assert request(change, revision=1, actor=OTHER, expected=409)["code"] == "EXCEPTION_LIMIT"
+    request(dict(operation="delete", id=series, revision=1, scope="occurrence", occurrence="2026-12-10"), revision=1, actor=OTHER)
+    print("PASS a calendar takes 20,000 changed occurrences, and one can still be cancelled")
+
+
+def stored_bookings():
+    """The member has 499 upcoming reservations."""
+    start = (datetime.now(timezone.utc) + timedelta(days=60)).replace(minute=0, second=0, microsecond=0)
+
+    def book(hours, expected=200):
+        first = start + timedelta(hours=hours)
+        schedule = dict(start=first.strftime("%Y-%m-%dT%H:%M:%S"), end=(first + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S"),
+                        timezone="UTC", frequency="once", count=1)
+        return request(dict(operation="create", resourceId=room, resourceRevision=1, schedule=schedule),
+                       path="bookings", actor=OTHER, expected=expected)
+
+    room = "00000000-0000-4000-8000-00000000dddd"
+    last = book(0)
+    assert book(1, expected=409)["code"] == "BOOKING_LIMIT"
+    request(dict(operation="cancel", resourceId=room, **last), path="bookings", revision=1, actor=OTHER)
+    book(1)
+    print("PASS a member has at most 500 upcoming reservations")
+
+
 if __name__ == "__main__":
     {"shares-prepare": shares_prepare, "shares": shares, "many-shares": many_shares, "heavy-shares": heavy_shares,
-     "invitations": invitations}[sys.argv[1]]()
+     "invitations": invitations, "stored-prepare": stored_prepare, "stored-calendar": stored_calendar,
+     "stored-member": stored_member, "stored-exceptions": stored_exceptions, "stored-bookings": stored_bookings}[sys.argv[1]]()

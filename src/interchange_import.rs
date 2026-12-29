@@ -592,6 +592,7 @@ use crate::{
     event::Bounds,
     routes::{REPLAY, STALE, checked_bounds, request_id},
     sharing::{self, Access},
+    storage::Holdings,
 };
 use axum::{Json, body::Body, extract::State, http::{HeaderMap, header}};
 use serde::Deserialize;
@@ -759,6 +760,7 @@ pub(crate) async fn commit(
             Err(REPLAY)
         };
     }
+    let held = Holdings::read(&mut tx, &who.organization_id, who.sub, payload.calendar_id).await?;
     let mut applied = 0_i32;
     for mut event in events {
         let decision = payload.decisions.get(&event.uid).ok_or(INVALID)?;
@@ -786,6 +788,8 @@ pub(crate) async fn commit(
         "INSERT INTO calendar_ical_import_requests (organization_id,owner_id,request_id,digest,applied)
          VALUES ($1,$2,$3,$4,$5)",
     ).bind(&who.organization_id).bind(who.sub).bind(key).bind(&digest[..]).bind(applied).execute(&mut *tx).await?;
+    // All or nothing, by what the import really stored.
+    held.check(&mut tx, &who.organization_id, who.sub, payload.calendar_id).await?;
     tx.commit().await?;
     Ok(Json(json!({"applied":applied})))
 }

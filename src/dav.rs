@@ -19,6 +19,7 @@ use crate::{
     capacity::{self, TOO_LARGE},
     interchange,
     sharing::{self, Access},
+    storage::Holdings,
 };
 
 const ROOT: &str = "/dav/caldav/";
@@ -357,6 +358,11 @@ async fn write(
         .fetch_optional(&mut *tx).await?;
 
     let digest = Sha256::digest(body);
+    let held = if event.is_some() {
+        Some(Holdings::read(&mut tx, &who.organization_id, owner, calendar.id).await?)
+    } else {
+        None
+    };
     let code = if let Some(current) = current {
         let mut tag=None;
         let selection=interchange::Selection { id:Some(current.id), ..Default::default() };
@@ -425,6 +431,10 @@ async fn write(
         import::store_event(&mut tx,who,owner,calendar.id,event,id,1,Some(name),&digest[..]).await?;
         StatusCode::CREATED
     };
+    if let Some(held) = held {
+        held.check(&mut tx, &who.organization_id, owner, calendar.id).await
+            .map_err(|fault| if fault.0 == StatusCode::CONFLICT { Fault(StatusCode::INSUFFICIENT_STORAGE, fault.1, fault.2) } else { fault })?;
+    }
     tx.commit().await?;
     Ok(code.into_response())
 }

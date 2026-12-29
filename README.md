@@ -125,6 +125,25 @@ with `ANSWER_TOO_LARGE`. The page then asks for fewer days at a time and
 names a day it cannot show. A CalDAV report names each event that did not fit
 with the status `507`, so the device can ask for it again.
 
+## Limits on what is stored
+
+| | One calendar | One member |
+| --- | --- | --- |
+| Events | 10,000 | 20,000 |
+| Changed or cancelled occurrences | 20,000 | 40,000 |
+| Upcoming reservations | | 500 |
+
+Events count for the owner of the calendar, whoever adds them. A write that
+goes beyond a limit is refused as a whole with `EVENT_LIMIT`,
+`EXCEPTION_LIMIT` or `BOOKING_LIMIT` (over CalDAV with the status `507`). An
+import counts what it would really store. Data that is already above a limit
+stays readable, and it can be changed and deleted. Cancelling one occurrence
+of a series is always possible. Subscribed calendars do not count: a member
+has at most 100 calendars, and one feed is limited to 240 KiB.
+
+One list or CalDAV answer still holds at most 2,000 events and 4,000 changed
+occurrences. A larger calendar is read by date range, and exported in parts.
+
 ## Subscription inputs
 
 Use the existing controller application-input projection with the signed

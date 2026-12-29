@@ -79,3 +79,4 @@ calendar_sql <<'SQL'
 DELETE FROM calendar_events WHERE owner_id=:'actor' AND details ? 'attendees'
     AND (details->>'title' ~ '^(Past|Ahead) ' OR details->>'title' IN ('Running series','Moved occurrence','Leap series'));
 SQL
+source tests/stored.sh

@@ -14,6 +14,7 @@ mod routes;
 mod series;
 mod settings;
 mod sharing;
+mod storage;
 mod subscriptions;
 
 use anyhow::{Result, ensure};
