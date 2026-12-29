@@ -132,7 +132,8 @@ The calendars that others share with a member have less room in the general
 view, usually 512 KiB together. One that does not fit is left out and named, and
 appears again in a shorter date range. Two limits remain: an event that is
 larger than 4 MiB with all its changed occurrences cannot be changed or deleted
-over CalDAV, only on the page, and an answer of 4 MiB must be received within 60
+over CalDAV, only on the page (a device can also send at most 64 KiB for one
+event with its changed occurrences), and an answer of 4 MiB must be received within 60
 seconds, which needs about 560 kbit/s.
 
 ## Limits on what is stored
