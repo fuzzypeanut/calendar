@@ -465,8 +465,59 @@ impl<'a> FileZones<'a> {
     }
 }
 
+/// How many lines and parameter values a file has, and how many of the values are on the line that has the most.
+///
+/// This follows the parser: it unfolds and trims lines in the same way, ends a name at the first `;` or `:`, a key only
+/// at `=`, and a value at `,`, `;` or `:` unless it is quoted. It never counts less than the parser would store.
+fn density(input: &str) -> (usize, usize) {
+    enum At {
+        Name,
+        Key { empty: bool },
+        Value { empty: bool },
+        Quoted,
+        Text,
+    }
+    // One more than there are lines, because the first line may look like the continuation of another.
+    let (mut items, mut values, mut most, mut at) = (1, 0, 0, At::Name);
+    for line in input.lines().filter(|line| !line.is_empty()) {
+        let line = if let Some(folded) = line.strip_prefix([' ', '\t']) {
+            folded.trim_end()
+        } else {
+            items += 1;
+            (values, at) = (0, At::Name);
+            line.trim()
+        };
+        for byte in line.bytes() {
+            at = match (at, byte) {
+                (At::Text, _) | (At::Name | At::Value { .. }, b':') => At::Text,
+                (At::Name | At::Value { .. }, b';') | (At::Key { empty: true }, b';') => At::Key { empty: true },
+                (At::Key { empty: false }, b'=') | (At::Value { .. }, b',') => {
+                    items += 1;
+                    values += 1;
+                    At::Value { empty: true }
+                }
+                (At::Key { .. }, _) => At::Key { empty: false },
+                (At::Value { empty: true }, b'"') => At::Quoted,
+                (At::Quoted, b'"') | (At::Value { .. }, _) => At::Value { empty: false },
+                (state, _) => state,
+            };
+        }
+        most = most.max(values);
+    }
+    (items, most)
+}
+
+/// The parser needs up to 250 bytes for each line and parameter, even for a line of three bytes. So a file with too many
+/// of them for its length is refused before the parser runs. The compact sample file in the tests has 16 bytes for
+/// each; 12 are required, beyond a few hundred that are free. One line may have 100 parameters, because the parser looks
+/// through the rest of the line for each of them.
+fn crowded(input: &str) -> bool {
+    let (items, most) = density(input);
+    items > 500 + input.len() / 12 || most > 100
+}
+
 pub(crate) fn parse(input: &str, source: Source) -> Result<Vec<Imported>, Fault> {
-    if input.len() > 240 * 1024 || input.contains('\0') {
+    if input.len() > 240 * 1024 || input.contains('\0') || crowded(input) {
         return Err(INVALID);
     }
     let mut calendar = ical::IcalParser::new(std::io::Cursor::new(
@@ -882,6 +933,89 @@ mod tests {
         format!(
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{zones}BEGIN:VEVENT\r\nUID:zone-test\r\nSUMMARY:Eastern Standard Time\r\n{fields}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
         )
+    }
+
+    fn with_lines(lines: &str) -> String {
+        calendar(&format!("DTSTART;VALUE=DATE:20260302\r\nDTEND;VALUE=DATE:20260303\r\n{lines}"), "")
+    }
+
+    #[test]
+    fn a_file_with_hardly_any_text_is_refused_before_the_parser_runs() {
+        for size in [64 * 1024, 240 * 1024] {
+            let room = size - 400;
+            for (name, lines) in [
+                ("lines", "A:\n".repeat(room / 3)),
+                ("one line of parameters", format!("A{}:", ";A=".repeat(room / 3))),
+                ("lines with a parameter", "A;A=:\n".repeat(room / 6)),
+                ("lines with parameters", format!("A{}:\n", ";A=".repeat(20)).repeat(room / 63)),
+                ("lists in parameters", format!("A;A={}:\n", "x,".repeat(9)).repeat(room / 24)),
+                ("folded parameters", format!("A{}:", ";A\n =".repeat(room / 5))),
+            ] {
+                let input = with_lines(&lines);
+                assert!(input.len() <= size);
+                for source in [Source::File, Source::CalDav, Source::Subscription] {
+                    let (refused, peak) = crate::allocations::peak(|| parse(&input, source).is_err());
+                    assert!(refused && peak < 1024, "{name}: {peak} bytes");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_most_crowded_file_that_is_accepted_needs_little_memory() {
+        for (size, limit) in [(64 * 1024, 2 * 1024 * 1024), (240 * 1024, 6 * 1024 * 1024)] {
+            let room = size - 400;
+            for (name, lines) in [
+                ("lines", "A:xxxxxxxxx\n".repeat(room / 12)),
+                ("lines with a parameter", "A;A=:xxxxxxxxxxxxxxxxxx\n".repeat(room / 24)),
+                ("lines with parameters", format!("A{}:xxxxxxxxx\n", ";A=xxxxxxxxx".repeat(100)).repeat(room / 1212)),
+                ("lists in parameters", format!("A;A=x{}:xxxxxx\n", ",xxxxxxxxxxxxx".repeat(9)).repeat(room / 139)),
+                ("alarms", "BEGIN:VALARM\nEND:VALARM\n".repeat(room / 24)),
+            ] {
+                let input = with_lines(&lines);
+                let (accepted, peak) = crate::allocations::peak(|| parse(&input, Source::CalDav).is_ok());
+                assert!(accepted && peak < limit, "{name}: {accepted}, {peak} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_file_from_a_calendar_program_is_accepted() {
+        let events: String = (0..380).map(|number| format!(
+            "BEGIN:VEVENT\nUID:{number}@example.test\nDTSTART:20260302T090000Z\nDTEND:20260302T100000Z\nDTSTAMP:20260301T090000Z\n\
+             SEQUENCE:0\nSTATUS:CONFIRMED\nTRANSP:OPAQUE\nCLASS:PUBLIC\nPRIORITY:5\nLOCATION:\nDESCRIPTION:\nSUMMARY:Call\n\
+             ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;RSVP=TRUE;CN=Kim;X-NUM-GUESTS=0:mailto:kim@example.test\n\
+             BEGIN:VALARM\nACTION:DISPLAY\nTRIGGER:-PT5M\nDESCRIPTION:Call\nEND:VALARM\nEND:VEVENT\n")).collect();
+        let input = format!("BEGIN:VCALENDAR\nVERSION:2.0\n{events}END:VCALENDAR\n");
+        assert!(input.len() > 140 * 1024 && !crowded(&input));
+        assert!(parse(&input, Source::Subscription).is_ok());
+        // A long web page as the description has its semicolons after the colon.
+        let page = with_lines(&format!("X-ALT-DESC;FMTTYPE=text/html:{}", "&nbsp;".repeat(30_000)));
+        assert!(parse(&page, Source::CalDav).is_ok());
+    }
+
+    #[test]
+    fn the_count_before_the_parser_is_never_lower_than_what_the_parser_stores() {
+        let mut state = 1_u64;
+        let mut next = |bound: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        let parts = ["A", ";", ";", ":", "=", "=", ",", "\"", "\"", " ", "\t", "\n", "\r\n", "\n ", "\n\t", "\u{a0}", ";A=", "B"];
+        let mut compared = 0;
+        for _ in 0..200_000 {
+            let input: String = (0..1 + next(24)).map(|_| parts[next(parts.len())]).collect();
+            let (items, most) = density(&input);
+            let mut stored = 0;
+            for property in ical::PropertyParser::from_reader(std::io::Cursor::new(input.as_bytes())).map_while(Result::ok) {
+                let values: usize = property.params.iter().flatten().map(|(_, values)| values.len()).sum();
+                assert!(values <= most, "{input:?}");
+                stored += 1 + values;
+                compared += values;
+            }
+            assert!(stored <= items, "{input:?}: {stored} stored, {items} counted");
+        }
+        assert!(compared > 10_000, "{compared}");
     }
 
     #[test]

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod allocations;
 mod audit;
 mod booking;
 mod calendars;

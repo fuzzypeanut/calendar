@@ -80,7 +80,10 @@ Organization group sharing is pending a least-privilege membership contract. Cal
 Use **Import calendar** to inspect an ICS file, choose a writable calendar you
 own, and resolve duplicate UIDs. Replacements require the revision shown in
 the review. A stale replacement cancels the batch. Imports are bounded to
-240 KiB and 500 event components. The supported subset uses date-valued
+240 KiB and 500 event components. A file that has more than one line or
+parameter for every 12 bytes, or more than 100 parameters on one line, is
+refused before it is read. The compact sample file in the tests has one for
+every 16 bytes. This also applies to CalDAV and to subscriptions. The supported subset uses date-valued
 all-day events, UTC or recognized IANA timezone identifiers, and Calendar's
 native recurrence rules. The parser rejects recurrence constructs it cannot
 represent. Calendar preserves usable IANA timezone definitions supplied by the

@@ -474,6 +474,11 @@ pub(crate) async fn serve(
     if matches!(method,Method::PUT | Method::DELETE) {
         let ["calendars",key,name]=pieces.as_slice() else { return Err(NOT_FOUND); };
         if !who.device_books.iter().any(|scope| scope==key) { return Err(NOT_FOUND); }
+        // Reading a large file needs several times its size.
+        if body.len() > capacity::SMALL_INPUT {
+            let _slot = app.capacity.enter(who.sub, capacity::Lane::Large).await?;
+            return write(&app,&who,key,name,&method,&headers,&body,capacity::LARGE).await;
+        }
         let (response, _slot) = app.capacity.measured(who.sub, |limit| {
             Box::pin(write(&app,&who,key,name,&method,&headers,&body,limit))
         }).await?;

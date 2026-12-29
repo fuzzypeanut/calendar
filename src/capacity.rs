@@ -35,6 +35,8 @@ const WAITING_EACH: usize = 32;
 const WAIT: Duration = Duration::from_secs(5);
 const SEND: Duration = Duration::from_secs(60);
 const RECEIVE: Duration = Duration::from_secs(10);
+/// The largest iCalendar text or upload that is read in the small lane.
+pub(crate) const SMALL_INPUT: usize = 64 * 1024;
 
 pub(crate) const BUSY: Fault = Fault(
     StatusCode::SERVICE_UNAVAILABLE,
@@ -135,9 +137,9 @@ impl Capacity {
     /// Read an import only once it has a place, so that waiting requests hold no uploads.
     pub(crate) async fn receive(&self, id: Uuid, headers: &HeaderMap, body: Body) -> Result<(Bytes, Slot), Fault> {
         let small = headers.get(header::CONTENT_LENGTH).and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<usize>().ok()).is_some_and(|size| size <= 64 * 1024);
+            .and_then(|value| value.parse::<usize>().ok()).is_some_and(|size| size <= SMALL_INPUT);
         let slot = self.enter(id, if small { Lane::Small } else { Lane::Large }).await?;
-        let limit = if small { 64 * 1024 } else { 512 * 1024 };
+        let limit = if small { SMALL_INPUT } else { 512 * 1024 };
         let bytes = tokio::time::timeout(RECEIVE, axum::body::to_bytes(body, limit)).await
             .map_err(|_| INVALID)?.map_err(|_| INVALID)?;
         Ok((bytes, slot))
