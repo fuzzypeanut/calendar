@@ -402,7 +402,7 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/events:
     get:
       operationId: listEvents
-      description: List overlapping owned and shared events for the delegated actor and organization. Project fields before applying search. Dates and instants use half-open ranges. Limit 2000 events, 93 dates and 94 elapsed days. An answer larger than 4 MiB is refused with 422 ANSWER_TOO_LARGE, never shortened. Ask for fewer days.
+      description: List overlapping owned and shared events for the delegated actor and organization. Project fields before applying search. Dates and instants use half-open ranges. Limit 2000 events, 93 dates and 94 elapsed days. The actor's own events are always read first and answer 422 only when they alone exceed the limit. A shared calendar with more than 1000 events or exceptions or 1 MiB in the range, with too much recurrence, or that no longer fits beside the others is left out alone. Up to 100 shared calendars are read, taking turns between their owners. Set omitted=true to have the calendars left out named. An answer larger than 4 MiB is refused with 422 ANSWER_TOO_LARGE. Ask for fewer days. With calendarId nothing is left out, and a limit answers 422.
       parameters:
         - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
@@ -410,12 +410,20 @@ paths:
         - { name: endDate, in: query, required: true, schema: { type: string, format: date } }
         - { name: q, in: query, schema: { type: string, maxLength: 160 } }
         - { name: calendarId, in: query, schema: { type: string, format: uuid } }
+        - { $ref: '#/components/parameters/Omitted' }
       responses:
         '200':
           description: Events in the range
           content:
             application/json:
-              schema: { type: array, maxItems: 2000, items: { $ref: '#/components/schemas/Event' } }
+              schema:
+                oneOf:
+                  - { type: array, maxItems: 2000, items: { $ref: '#/components/schemas/Event' } }
+                  - allOf:
+                      - { $ref: '#/components/schemas/Omissions' }
+                      - type: object
+                        required: [items]
+                        properties: { items: { type: array, maxItems: 2000, items: { $ref: '#/components/schemas/Event' } } }
         default: { $ref: '#/components/responses/Error' }
     post:
       operationId: changeEvent
@@ -450,16 +458,20 @@ paths:
       operationId: listCalendars
       responses:
         '200':
-          description: Owned calendars and current individual and organization group grants
+          description: Owned calendars, up to 200 calendars shared by individual and organization group grants, and up to 200 of those that the actor has hidden
           content:
             application/json:
               schema:
                 type: array
-                maxItems: 200
+                maxItems: 500
                 items:
                   allOf:
                     - { $ref: '#/components/schemas/Calendar' }
-                    - { type: object, required: [access], properties: { access: { $ref: '#/components/schemas/Access' } } }
+                    - type: object
+                      required: [access]
+                      properties:
+                        access: { $ref: '#/components/schemas/Access' }
+                        hidden: { const: true, description: The actor's views leave this shared calendar out }
         default: { $ref: '#/components/responses/Error' }
     post:
       operationId: createCalendar
@@ -484,37 +496,38 @@ paths:
   /api/v1/plugins/org.fuzzypeanut.calendar/availability:
     get:
       operationId: listBusyIntervals
-      description: Bounded busy intervals visible to the actor. Carries no titles, descriptions, locations or identifiers. A range whose events are too large to read together is refused with 422 ANSWER_TOO_LARGE. Ask for fewer days.
+      description: Bounded busy intervals visible to the actor, at most 2000 from events and 2000 from the actor's reservations. Carries no titles, descriptions, locations or event identifiers. Shared calendars are left out as for listEvents. A range whose own events are too large to read together is refused with 422 ANSWER_TOO_LARGE. Ask for fewer days.
       parameters:
         - { name: calendarId, in: query, schema: { type: string, format: uuid } }
         - { name: start, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: end, in: query, required: true, schema: { type: string, format: date-time } }
         - { name: startDate, in: query, required: true, schema: { type: string, format: date } }
         - { name: endDate, in: query, required: true, schema: { type: string, format: date } }
+        - { $ref: '#/components/parameters/Omitted' }
       responses:
         '200':
           description: Visible busy intervals
           content:
             application/json:
               schema:
-                type: array
-                maxItems: 2000
-                items:
-                  oneOf:
-                    - type: object
-                      required: [kind, start, end]
-                      properties:
-                        kind: { const: timed }
-                        start: { type: string, format: date-time }
-                        end: { type: string, format: date-time }
-                    - { $ref: '#/components/schemas/AllDay' }
+                oneOf:
+                  - { type: array, maxItems: 4000, items: { $ref: '#/components/schemas/BusyInterval' } }
+                  - allOf:
+                      - { $ref: '#/components/schemas/Omissions' }
+                      - type: object
+                        required: [items]
+                        properties: { items: { type: array, maxItems: 4000, items: { $ref: '#/components/schemas/BusyInterval' } } }
         default: { $ref: '#/components/responses/Error' }
   /api/v1/plugins/org.fuzzypeanut.calendar/invitations:
     get:
       operationId: listInvitations
-      description: List the current actor's in-app invitations. An event ID requests the organizer's current RSVP roster and email delivery availability.
+      description: List the current actor's in-app invitations by date, 100 at a time. Invitations to events that have ended are left out. An event ID requests the organizer's current RSVP roster and email delivery availability.
       parameters:
         - { name: eventId, in: query, schema: { type: string, format: uuid } }
+        - name: after
+          in: query
+          description: Continue after this invitation, given as its date and event ID (2026-12-08/ID). Not together with eventId. An answer with fewer than 100 invitations is the last one.
+          schema: { type: string, pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}/[0-9a-f-]{36}$' }
       responses:
         '200':
           description: Privacy-projected inbox or organizer response map
@@ -656,11 +669,32 @@ paths:
                 required: [revision]
                 properties: { revision: { type: integer, minimum: 1 } }
         default: { $ref: '#/components/responses/Error' }
+  /api/v1/plugins/org.fuzzypeanut.calendar/shares/hidden:
+    post:
+      operationId: hideSharedCalendar
+      description: Leave a calendar shared with the actor out of the actor's own views and availability, or take it back. The grant and all other members are unaffected. Repeating a request has no further effect.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/HiddenCalendar' }
+      responses:
+        '200':
+          description: The committed choice
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HiddenCalendar' }
+        default: { $ref: '#/components/responses/Error' }
 
 components:
   securitySchemes:
     scopedDelegation: { type: http, scheme: bearer }
   parameters:
+    Omitted:
+      name: omitted
+      in: query
+      description: Answer with an object that also names the shared calendars left out.
+      schema: { type: boolean, default: false }
     RequestKey:
       name: Idempotency-Key
       in: header
@@ -800,6 +834,37 @@ components:
         start: { type: integer, minimum: 0, maximum: 1438, description: Local minutes after midnight }
         end: { type: integer, minimum: 1, maximum: 1439, description: Local minutes after midnight }
         showTime: { type: boolean }
+    Omissions:
+      type: object
+      required: [omitted, moreOmitted]
+      properties:
+        omitted:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            required: [calendarId, name, reason]
+            properties:
+              calendarId: { type: string, format: uuid }
+              name: { type: string }
+              reason: { enum: [events, shares], description: 'events: too many events in this range. shares: more shared calendars than are read.' }
+        moreOmitted: { type: boolean, description: Further shared calendars are left out and not named }
+    BusyInterval:
+      oneOf:
+        - type: object
+          required: [kind, start, end]
+          properties:
+            kind: { const: timed }
+            start: { type: string, format: date-time }
+            end: { type: string, format: date-time }
+        - { $ref: '#/components/schemas/AllDay' }
+    HiddenCalendar:
+      type: object
+      additionalProperties: false
+      required: [calendarId, hidden]
+      properties:
+        calendarId: { type: string, format: uuid }
+        hidden: { type: boolean }
     Event:
       type: object
       required: [id, revision, details, start, end, editable]

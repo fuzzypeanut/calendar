@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import Button from '../../design-system/src/Button.svelte'
   import Dialog from '../../design-system/src/Dialog.svelte'
   import ReceivedMail from './ReceivedMail.svelte'
@@ -12,9 +13,21 @@
   let loading = $state(true)
   let replying = $state(false)
   const labels = {awaitingResponse:'Awaiting response', accepted:'Accepted', declined:'Declined', tentative:'Tentative'}
-  async function load(signal?: AbortSignal) {
+  const page = 100
+  let more = $state(false)
+  // Reads as many pages as are shown, or one further page.
+  async function load(signal?: AbortSignal, further = false) {
+    const wanted = items.length + (further ? 1 : 0)
     try {
-      items = await context.request<Invitation[]>('/invitations', {signal})
+      let read: Invitation[] = further ? items : []
+      do {
+        const last = read.at(-1)
+        const query = last ? '?' + new URLSearchParams({after: last.date + '/' + last.eventId}) : ''
+        const next = await context.request<Invitation[]>('/invitations' + query, {signal})
+        read = [...read, ...next]
+        more = next.length === page
+      } while (more && read.length < wanted)
+      items = read
     } catch {
       if (!signal?.aborted) error = 'Invitations could not be loaded.'
     } finally {
@@ -23,7 +36,7 @@
   }
   $effect(() => {
     const controller = new AbortController()
-    void load(controller.signal)
+    untrack(() => void load(controller.signal))
     return () => controller.abort()
   })
   async function reply(item: Invitation, response: Exclude<Response,'awaitingResponse'>) {
@@ -52,5 +65,6 @@
       <Button disabled={replying || item.response === 'declined'} onclick={() => reply(item,'declined')}>Decline</Button>
     </section>
   {/each}
+  {#if more}<Button disabled={replying} onclick={() => load(undefined, true)}>Show more invitations</Button>{/if}
   <ReceivedMail {context} {changed} />
 </Dialog>

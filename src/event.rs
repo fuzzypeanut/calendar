@@ -108,14 +108,10 @@ pub(crate) enum InvalidEvent {
 }
 
 impl Details {
-    /// The memory that this event uses, near enough to bound an answer.
+    /// What this event uses of an answer: at least its memory and its JSON text, in which escaped characters are longer.
     pub(crate) fn weight(&self) -> usize {
-        let actors = match &self.visibility {
-            Visibility::Custom { actors } => actors.len() * 16,
-            _ => 0,
-        };
-        let attendees: usize = self.attendees.iter().map(|attendee| size_of::<Attendee>() + attendee.email.len()).sum();
-        size_of::<Self>() + self.title.len() + self.description.len() + self.location.len() + actors + attendees
+        // 128 for the fields around it: identifiers, revision and times.
+        128 + size_of::<Self>() + self.attendees.len() * size_of::<Attendee>() + crate::capacity::json_length(self)
     }
 
     pub(crate) fn matches(&self, query: &str) -> bool {

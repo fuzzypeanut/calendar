@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     App, Fault, INVALID, UNAVAILABLE, actor,
-    capacity::{self, Room},
+    capacity::{self, Room, TOO_LARGE},
     event::{Bounds, Details, InvalidEvent, Visibility},
     sharing::{self, Access},
 };
@@ -56,6 +56,59 @@ pub(crate) struct Range {
     pub(crate) end_date: NaiveDate,
     q: Option<String>,
     calendar_id: Option<Uuid>,
+    /// Answer with an object that also names the shared calendars left out.
+    #[serde(default)]
+    omitted: bool,
+}
+
+/// A shared calendar that the answer does not contain.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Omitted {
+    calendar_id: Uuid,
+    name: String,
+    /// `events`: more events in this range than one shared calendar may add. `shares`: more shared calendars than fit.
+    reason: &'static str,
+}
+
+struct View {
+    events: Vec<Event>,
+    omitted: Vec<Omitted>,
+    more_omitted: bool,
+}
+
+#[derive(Serialize)]
+#[serde(untagged, rename_all_fields = "camelCase")]
+pub(crate) enum Answer<T> {
+    List(Vec<T>),
+    Named { items: Vec<T>, omitted: Vec<Omitted>, more_omitted: bool },
+}
+
+impl<T> Answer<T> {
+    fn new(named: bool, items: Vec<T>, omitted: Vec<Omitted>, more_omitted: bool) -> Self {
+        if named { Self::Named { items, omitted, more_omitted } } else { Self::List(items) }
+    }
+}
+
+/// What one read of a calendar may cost.
+pub(crate) struct Limits {
+    pub(crate) events: usize,
+    pub(crate) exceptions: usize,
+}
+const OWN: Limits = Limits { events: 2000, exceptions: 4000 };
+const SHARED: Limits = Limits { events: 1000, exceptions: 1000 };
+/// Work on recurring events: the member's own, all calendars of one other member, all shared calendars.
+const OWN_WORK: usize = 100_000;
+const SHARER_WORK: usize = 50_000;
+const SHARED_WORK: usize = 200_000;
+/// What one shared calendar may use of an answer, and the room for the names of those left out.
+const SHARED_BYTES: usize = 1024 * 1024;
+const NAMES_BYTES: usize = 256 * 1024;
+
+impl sharing::Grant {
+    fn left_out(self) -> Omitted {
+        Omitted { calendar_id: self.calendar_id, name: self.name, reason: "events" }
+    }
 }
 
 #[derive(sqlx::FromRow, Serialize)]
@@ -83,7 +136,11 @@ pub(crate) async fn list(
     let Query(range) = query.map_err(|_| INVALID)?;
     let (answer, slot) = app.capacity.measured(who.sub, |limit| {
         let (app, who, range) = (&app, &who, &range);
-        Box::pin(async move { capacity::json(&visible_range(app, who, range, limit).await?, limit) })
+        Box::pin(async move {
+            let view = visible_range(app, who, range, limit).await?;
+            let answer = Answer::new(range.omitted, view.events, view.omitted, view.more_omitted);
+            capacity::json(&answer, limit + NAMES_BYTES)
+        })
     }).await?;
     Ok(capacity::json_response(answer, slot))
 }
@@ -113,16 +170,16 @@ pub(crate) async fn availability(
     }
     let (answer, slot) = app.capacity.measured(who.sub, |limit| {
         let (app, who, range) = (&app, &who, &range);
-        Box::pin(async move { capacity::json(&busy(app, who, range, limit).await?, limit) })
+        Box::pin(async move { capacity::json(&busy(app, who, range, limit).await?, limit + NAMES_BYTES) })
     }).await?;
     Ok(capacity::json_response(answer, slot))
 }
 
-async fn busy(app: &App, who: &crate::Claims, range: &Range, limit: usize) -> Result<Vec<BusySlot>, Fault> {
+async fn busy(app: &App, who: &crate::Claims, range: &Range, limit: usize) -> Result<Answer<BusySlot>, Fault> {
     let personal = range.calendar_id.is_none().then_some((range.start, range.end));
-    let events = visible_range(app, who, range, limit).await?;
+    let view = visible_range(app, who, range, limit).await?;
     let mut intervals = Vec::new();
-    for event in events {
+    for event in view.events {
         if matches!(event.details.availability, crate::event::Availability::Free) {
             continue;
         }
@@ -141,10 +198,11 @@ async fn busy(app: &App, who: &crate::Claims, range: &Range, limit: usize) -> Re
              WHERE b.organization_id=$1 AND b.actor_id=$2 AND s.ends_at > $3 AND s.starts_at < $4
              ORDER BY s.starts_at LIMIT 2001"
         ).bind(&who.organization_id).bind(who.sub).bind(start).bind(end).fetch_all(&app.db).await?;
-        if intervals.len() + booked.len() > 2000 { return Err(RESULT_LIMIT); }
+        // Counted alone, so that the events of others cannot make the member's reservations exceed the limit.
+        if booked.len() > 2000 { return Err(RESULT_LIMIT); }
         intervals.extend(booked.into_iter().map(|(start, end)| BusySlot::Timed {start, end}));
     }
-    Ok(intervals)
+    Ok(Answer::new(range.omitted, intervals, view.omitted, view.more_omitted))
 }
 
 async fn visible_range(
@@ -152,7 +210,7 @@ async fn visible_range(
     who: &crate::Claims,
     range: &Range,
     limit: usize,
-) -> Result<Vec<Event>, Fault> {
+) -> Result<View, Fault> {
     if range
         .q
         .as_ref()
@@ -166,58 +224,63 @@ async fn visible_range(
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx).await?;
-    let mut work = 100_000;
+    let mut events = Vec::new();
+    let mut omitted = Vec::new();
+    let mut more_omitted = false;
     let mut room = Room::new(limit);
-    let grants = if let Some(calendar) = range.calendar_id {
-        let (owner_id, access) = sharing::calendar_access(app, &mut tx, who, calendar, false).await?;
-        vec![sharing::Grant { owner_id, calendar_id: calendar, access: access as i16 + 1 }]
-    } else {
-        sharing::received(app, &mut tx, who).await?
-    };
-    let mut events = if range.calendar_id.is_none() {
-        read_range(&mut tx, who, who.sub, None, range, &mut work, &mut room).await?
-    } else {
-        Vec::new()
-    };
-    for grant in grants {
-        let access = Access::from_value(grant.access)?;
-        let mut shared = read_range(
-            &mut tx,
-            who,
-            grant.owner_id,
-            Some(grant.calendar_id),
-            range,
-            &mut work,
-            &mut room,
-        )
-        .await?;
-        if grant.owner_id == who.sub {
-            events.append(&mut shared);
-            continue;
+    if let Some(calendar) = range.calendar_id {
+        // One calendar is all that was asked for, so a limit is an error and nothing is left out.
+        let (owner, access) = sharing::calendar_access(app, &mut tx, who, calendar, false).await?;
+        events = read_range(&mut tx, who, owner, Some(calendar), range, &OWN, &mut { OWN_WORK }, &mut room).await?;
+        if owner != who.sub {
+            project_shared(&mut events, who.sub, access);
         }
-        shared.retain_mut(|event| {
-            let allowed = event.details.permitted(who.sub, access);
-            let organizer_only = !event.details.attendees.is_empty() || !event.details.reminders.is_empty()
-                || event.series_details.as_ref().is_some_and(|series| !series.attendees.is_empty() || !series.reminders.is_empty());
-            if let Some(series) = event.series_details.as_ref() {
-                if series.permitted(who.sub, access) < Access::Full || allowed < Access::Full {
-                    event.series_details = None;
+    } else {
+        // The member's own calendars come first, with limits that nobody else's events count towards.
+        let own = read_range(&mut tx, who, who.sub, None, range, &OWN, &mut { OWN_WORK }, &mut room).await?;
+        let received = sharing::received(app, &mut tx, who).await?;
+        more_omitted = received.more;
+        omitted.extend(received.surplus.into_iter().map(|grant| {
+            Omitted { calendar_id: grant.calendar_id, name: grant.name, reason: "shares" }
+        }));
+        let (places, bytes) = (OWN.events - own.len(), room.left());
+        let mut work = SHARED_WORK;
+        let mut spent = std::collections::HashMap::<Uuid, usize>::new();
+        let mut kept: Vec<Shared> = Vec::new();
+        for grant in received.shown {
+            let access = Access::from_value(grant.access)?;
+            let used = spent.entry(grant.owner_id).or_default();
+            let budget = work.min(SHARER_WORK - *used);
+            let mut left = budget;
+            let share = bytes.min(SHARED_BYTES);
+            let mut room = Room::new(share);
+            let read = read_range(
+                &mut tx, who, grant.owner_id, Some(grant.calendar_id), range, &SHARED, &mut left, &mut room,
+            ).await;
+            *used += budget - left;
+            work -= budget - left;
+            match read {
+                Ok(mut events) => {
+                    project_shared(&mut events, who.sub, access);
+                    kept.push(Shared { grant, events, bytes: share - room.left() });
                 }
+                // The large attempt has more room.
+                Err(fault) if fault.1 == TOO_LARGE.1 && limit < capacity::LARGE => return Err(fault),
+                Err(fault) if [RESULT_LIMIT.1, TOO_LARGE.1].contains(&fault.1) => omitted.push(grant.left_out()),
+                Err(fault) => return Err(fault),
             }
-            if let Some(series) = event.series_details.as_mut() {
-                series.project(Access::Full, None);
+            while kept.iter().map(|shared| shared.events.len()).sum::<usize>() > places {
+                omitted.push(kept.remove(largest(&kept, |shared| shared.events.len())).grant.left_out());
             }
-            event.editable = allowed >= Access::Editor && !organizer_only
-                && (event.occurrence.is_none() || event.series_details.is_some());
-            if allowed < Access::Full {
-                event.occurrence = None;
+            while kept.iter().map(|shared| shared.bytes).sum::<usize>() > bytes {
+                if limit < capacity::LARGE {
+                    return Err(TOO_LARGE);
+                }
+                omitted.push(kept.remove(largest(&kept, |shared| shared.bytes)).grant.left_out());
             }
-            event.details.project(allowed, event.start.zip(event.end))
-        });
-        events.append(&mut shared);
-        if events.len() > 2000 {
-            return Err(RESULT_LIMIT);
         }
+        events.extend(own);
+        events.extend(kept.into_iter().flat_map(|shared| shared.events));
     }
     let readonly: std::collections::HashSet<Uuid> = sqlx::query_scalar(
         "SELECT calendar_id FROM calendar_subscriptions WHERE organization_id=$1 AND owner_id=$2",
@@ -239,7 +302,52 @@ async fn visible_range(
             event.occurrence,
         )
     });
-    Ok(events)
+    Ok(View { events, omitted, more_omitted })
+}
+
+/// A shared calendar that has been read.
+struct Shared {
+    grant: sharing::Grant,
+    events: Vec<Event>,
+    bytes: usize,
+}
+
+/// The calendar to leave out when the shared ones together exceed a limit: the largest one of the member whose
+/// calendars use the most of it. One member's dense calendars therefore do not displace those of others.
+fn largest(kept: &[Shared], size: impl Fn(&Shared) -> usize) -> usize {
+    let mut totals = std::collections::HashMap::<Uuid, usize>::new();
+    for shared in kept {
+        *totals.entry(shared.grant.owner_id).or_default() += size(shared);
+    }
+    (0..kept.len())
+        .max_by_key(|&index| {
+            let owner = kept[index].grant.owner_id;
+            (totals[&owner], owner, size(&kept[index]))
+        })
+        .unwrap_or_default()
+}
+
+/// Reduce another member's events to what the grant shows.
+fn project_shared(events: &mut Vec<Event>, actor: Uuid, access: Access) {
+    events.retain_mut(|event| {
+        let allowed = event.details.permitted(actor, access);
+        let organizer_only = !event.details.attendees.is_empty() || !event.details.reminders.is_empty()
+            || event.series_details.as_ref().is_some_and(|series| !series.attendees.is_empty() || !series.reminders.is_empty());
+        if let Some(series) = event.series_details.as_ref() {
+            if series.permitted(actor, access) < Access::Full || allowed < Access::Full {
+                event.series_details = None;
+            }
+        }
+        if let Some(series) = event.series_details.as_mut() {
+            series.project(Access::Full, None);
+        }
+        event.editable = allowed >= Access::Editor && !organizer_only
+            && (event.occurrence.is_none() || event.series_details.is_some());
+        if allowed < Access::Full {
+            event.occurrence = None;
+        }
+        event.details.project(allowed, event.start.zip(event.end))
+    });
 }
 
 async fn read_range(
@@ -248,6 +356,7 @@ async fn read_range(
     owner: Uuid,
     calendar: Option<Uuid>,
     range: &Range,
+    limits: &Limits,
     work: &mut usize,
     room: &mut Room,
 ) -> Result<Vec<Event>, Fault> {
@@ -256,19 +365,20 @@ async fn read_range(
         "SELECT id, revision, details, lower(timed) AS start, upper(timed) AS end, true AS editable
          FROM calendar_events WHERE organization_id = $1 AND owner_id = $2 AND NOT (details ? 'repeat')
          AND (timed && tstzrange($3, $4, '[)') OR all_day && daterange($5, $6, '[)'))
-         AND ($7::uuid IS NULL OR calendar_id=$7) LIMIT 2001",
+         AND ($7::uuid IS NULL OR calendar_id=$7) LIMIT $8",
     ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
-     .bind(range.start_date).bind(range.end_date).bind(calendar).fetch(&mut *tx);
+     .bind(range.start_date).bind(range.end_date).bind(calendar)
+     .bind(limits.events as i64 + 1).fetch(&mut *tx);
     let mut events = Vec::new();
     while let Some(event) = rows.try_next().await? {
-        if events.len() == 2000 {
+        if events.len() == limits.events {
             return Err(RESULT_LIMIT);
         }
         room.take(event.details.weight())?;
         events.push(event);
     }
     drop(rows);
-    crate::series::append_occurrences(tx, who, owner, calendar, range, work, room, &mut events).await?;
+    crate::series::append_occurrences(tx, who, owner, calendar, range, limits, work, room, &mut events).await?;
     Ok(events)
 }
 

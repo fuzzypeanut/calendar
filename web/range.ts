@@ -1,4 +1,4 @@
-import { addDays, days, midnight } from './dates'
+import { addDays, days, midnight, type Omissions } from './dates'
 
 type Request = <T>(path: string, options?: RequestInit) => Promise<T>
 const tooLarge = ['ANSWER_TOO_LARGE', 'RANGE_TOO_DENSE']
@@ -7,18 +7,19 @@ const tooLarge = ['ANSWER_TOO_LARGE', 'RANGE_TOO_DENSE']
  * are too large on their own are named in `missing`. */
 export async function readEvents<T extends { id: string; start: string | null; occurrence?: string }>(
   request: Request, start: string, end: string, filter: string, signal: AbortSignal
-): Promise<{ events: T[]; missing: string[] }> {
+): Promise<{ events: T[]; missing: string[] } & Omissions> {
   const query = new URLSearchParams({
-    start: midnight(start).toISOString(), end: midnight(end).toISOString(), startDate: start, endDate: end
+    start: midnight(start).toISOString(), end: midnight(end).toISOString(), startDate: start, endDate: end, omitted: 'true'
   })
   if (filter) query.set('q', filter)
   try {
-    return { events: await request<T[]>('/events?' + query, { signal }), missing: [] }
+    const { items, omitted, moreOmitted } = await request<{ items: T[] } & Omissions>('/events?' + query, { signal })
+    return { events: items, missing: [], omitted, moreOmitted }
   } catch (failure) {
     if (signal.aborted || !(failure instanceof Error) || !tooLarge.includes(failure.message)) throw failure
   }
   const count = Math.round((+midnight(end) - +midnight(start)) / 86400000)
-  if (count <= 1) return { events: [], missing: days(start, 1) }
+  if (count <= 1) return { events: [], missing: days(start, 1), omitted: [], moreOmitted: false }
   const middle = addDays(start, Math.floor(count / 2))
   const first = await readEvents<T>(request, start, middle, filter, signal)
   const second = await readEvents<T>(request, middle, end, filter, signal)
@@ -27,6 +28,8 @@ export async function readEvents<T extends { id: string; start: string | null; o
   const known = new Set(first.events.map(key))
   return {
     events: [...first.events, ...second.events.filter(event => !known.has(key(event)))],
-    missing: [...first.missing, ...second.missing]
+    missing: [...first.missing, ...second.missing],
+    omitted: [...new Map([...first.omitted, ...second.omitted].map(item => [item.calendarId, item])).values()],
+    moreOmitted: first.moreOmitted || second.moreOmitted
   }
 }

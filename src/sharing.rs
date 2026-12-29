@@ -48,7 +48,24 @@ pub(crate) struct Grant {
     pub(crate) owner_id: Uuid,
     pub(crate) calendar_id: Uuid,
     pub(crate) access: i16,
+    pub(crate) name: String,
 }
+
+/// The calendars that others share with a member.
+#[derive(Default)]
+pub(crate) struct Received {
+    /// Those that the member's views read, at most 100.
+    pub(crate) shown: Vec<Grant>,
+    /// Up to 100 further ones, which the views leave out.
+    pub(crate) surplus: Vec<Grant>,
+    /// There are more than `surplus` holds.
+    pub(crate) more: bool,
+    /// Those that the member has hidden.
+    pub(crate) hidden: Vec<Grant>,
+}
+
+const SHOWN: usize = 100;
+const LISTED: usize = 200;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,24 +104,77 @@ async fn matching_groups(
     Ok(matching)
 }
 
-pub(crate) async fn received(app: &App, db: &mut PgConnection, who: &Claims) -> Result<Vec<Grant>, Fault> {
+pub(crate) async fn received(app: &App, db: &mut PgConnection, who: &Claims) -> Result<Received, Fault> {
     let candidates: Vec<String> = sqlx::query_scalar(
         "SELECT DISTINCT group_id FROM calendar_group_grants WHERE organization_id=$1 AND owner_id<>$2 LIMIT 129",
     ).bind(&who.organization_id).bind(who.sub).fetch_all(&mut *db).await?;
     if candidates.len() > 128 { return Err(crate::routes::RESULT_LIMIT); }
     let groups = matching_groups(app, who, &candidates).await?;
-    let grants = sqlx::query_as(
-        "SELECT owner_id,calendar_id,max(access) AS access FROM (
-             SELECT owner_id,calendar_id,access FROM calendar_grants WHERE organization_id=$1 AND grantee_id=$2
-             UNION ALL
-             SELECT owner_id,calendar_id,access FROM calendar_group_grants
-                 WHERE organization_id=$1 AND owner_id<>$2 AND group_id=ANY($3)
-         ) AS applicable GROUP BY owner_id,calendar_id LIMIT 101",
-    ).bind(&who.organization_id).bind(who.sub).bind(&groups).fetch_all(db).await?;
-    if grants.len() > 100 {
-        return Err(crate::routes::RESULT_LIMIT);
+    // Every owner's first calendar comes before anybody's second one, so that a member who shares many calendars
+    // does not displace the calendars of others.
+    let rows: Vec<(Uuid, Uuid, i16, String, bool)> = sqlx::query_as(
+        "SELECT owner_id,calendar_id,access,name,hidden FROM (
+             SELECT *,row_number() OVER (PARTITION BY hidden ORDER BY turn,calendar_id) AS place FROM (
+                 SELECT a.owner_id,a.calendar_id,a.access,c.name,h.calendar_id IS NOT NULL AS hidden,
+                     row_number() OVER (PARTITION BY a.owner_id,h.calendar_id IS NOT NULL ORDER BY a.calendar_id) AS turn
+                 FROM (
+                     SELECT owner_id,calendar_id,max(access) AS access FROM (
+                         SELECT owner_id,calendar_id,access FROM calendar_grants WHERE organization_id=$1 AND grantee_id=$2
+                         UNION ALL
+                         SELECT owner_id,calendar_id,access FROM calendar_group_grants
+                             WHERE organization_id=$1 AND owner_id<>$2 AND group_id=ANY($3)
+                     ) AS applicable GROUP BY owner_id,calendar_id
+                 ) a
+                 JOIN calendars c ON c.organization_id=$1 AND c.owner_id=a.owner_id AND c.id=a.calendar_id
+                 LEFT JOIN calendar_hidden_shares h
+                     ON h.organization_id=$1 AND h.member_id=$2 AND h.calendar_id=a.calendar_id
+             ) AS turns
+         ) AS places WHERE place <= $4 ORDER BY hidden,place",
+    ).bind(&who.organization_id).bind(who.sub).bind(&groups).bind(LISTED as i64 + 1).fetch_all(db).await?;
+    let mut received = Received::default();
+    for (owner_id, calendar_id, access, name, hidden) in rows {
+        let grant = Grant { owner_id, calendar_id, access, name };
+        if hidden {
+            if received.hidden.len() < LISTED { received.hidden.push(grant); }
+        } else if received.shown.len() < SHOWN {
+            received.shown.push(grant);
+        } else if received.shown.len() + received.surplus.len() < LISTED {
+            received.surplus.push(grant);
+        } else {
+            received.more = true;
+        }
     }
-    Ok(grants)
+    Ok(received)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct Hide {
+    calendar_id: Uuid,
+    hidden: bool,
+}
+
+/// Leave a received calendar out of the member's own views, or take it back. It changes nothing for anybody else.
+pub(crate) async fn hide(
+    State(app): State<Arc<App>>, headers: HeaderMap,
+    body: Result<Json<Hide>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<Value>, Fault> {
+    let who = actor(&app, &headers).await?;
+    let Json(change) = body.map_err(|_| INVALID)?;
+    let mut db = app.db.acquire().await?;
+    if change.hidden {
+        let (owner, access) = calendar_access(&app, &mut db, &who, change.calendar_id, false).await?;
+        if access == Access::Owner { return Err(INVALID); }
+        sqlx::query(
+            "INSERT INTO calendar_hidden_shares (organization_id,member_id,owner_id,calendar_id)
+             SELECT organization_id,$2,owner_id,id FROM calendars WHERE organization_id=$1 AND owner_id=$3 AND id=$4
+             ON CONFLICT DO NOTHING",
+        ).bind(&who.organization_id).bind(who.sub).bind(owner).bind(change.calendar_id).execute(&mut *db).await?;
+    } else {
+        sqlx::query("DELETE FROM calendar_hidden_shares WHERE organization_id=$1 AND member_id=$2 AND calendar_id=$3")
+            .bind(&who.organization_id).bind(who.sub).bind(change.calendar_id).execute(&mut *db).await?;
+    }
+    Ok(Json(json!({"calendarId":change.calendar_id,"hidden":change.hidden})))
 }
 
 // Serialize grant changes and protected mutations against the calendar owner row.

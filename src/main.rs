@@ -298,6 +298,7 @@ async fn main() -> Result<()> {
             "/api/v1/plugins/org.fuzzypeanut.calendar/shares",
             get(sharing::list).post(sharing::change),
         )
+        .route("/api/v1/plugins/org.fuzzypeanut.calendar/shares/hidden", axum::routing::post(sharing::hide))
         .route(
             "/api/v1/plugins/org.fuzzypeanut.calendar/shares/recipients",
             axum::routing::post(sharing::search).layer(axum::extract::DefaultBodyLimit::max(4096)),

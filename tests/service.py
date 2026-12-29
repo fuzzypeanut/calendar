@@ -1157,12 +1157,22 @@ def measure(expected_count=301):
           f"{expected_count} matching events, p50/p95/p99 {percentiles} ms, max {times[-1]:.1f} ms, zero mismatched responses")
 
 
+def week_of(day):
+    start = datetime.fromisoformat(day)
+    end = (start + timedelta(days=5)).date().isoformat()
+    return f"?start={day}T00:00:00Z&end={end}T00:00:00Z&startDate={day}&endDate={end}"
+
+
 def collaboration_create():
+    # Invitations to events that have ended are not listed, so these lie ahead.
+    day, after = ((datetime.now(timezone.utc) + timedelta(days=n)).date().isoformat() for n in (30, 31))
+    week = week_of(day)
     calendar = dict(id=str(uuid4()), name="Collaboration fixture", color="#23716c")
     request(calendar, path="calendars", key=calendar["id"])
     request(dict(revision=0, grant=dict(calendarId=calendar["id"], granteeId=OTHER, access="editor")),
             path="shares", revision=0)
     details = {**DETAILS, "calendarId": calendar["id"], "visibility": {"kind":"private"},
+               "when": dict(kind="allDay", start=day, end=after),
                "attendees":[{"email":"recipient@example.test","accountId":OTHER,"role":"required"},
                             {"email":"external@example.test","role":"optional"}],
                "reminders":[5,30]}
@@ -1171,12 +1181,12 @@ def collaboration_create():
     assert len(expected) == 1 and expected[0]["title"] == "Private event"
     assert expected[0]["role"] == "required" and expected[0]["response"] == "awaitingResponse"
     assert "Confidential" not in json.dumps(expected) and "example.test" not in json.dumps(expected)
-    shared = request(actor=OTHER, query=RANGE+"&calendarId="+calendar["id"])
+    shared = request(actor=OTHER, query=week+"&calendarId="+calendar["id"])
     assert len(shared) == 1 and shared[0]["details"]["title"] == "Busy"
     assert "attendees" not in shared[0]["details"] and "reminders" not in shared[0]["details"]
-    assert request(path="availability", actor=OTHER, query=RANGE+"&calendarId="+calendar["id"]) == [
-        {"kind":"allDay","start":"2026-12-08","end":"2026-12-09"}]
-    request(path="availability", actor=OTHER, query=RANGE+"&calendarId="+str(uuid4()), expected=403)
+    assert request(path="availability", actor=OTHER, query=week+"&calendarId="+calendar["id"]) == [
+        {"kind":"allDay","start":day,"end":after}]
+    request(path="availability", actor=OTHER, query=week+"&calendarId="+str(uuid4()), expected=403)
     response = dict(eventId=event["id"], eventRevision=1, response="accepted")
     request(response, path="invitations", expected=403)
     request(response, path="invitations", actor=OTHER, org="different-organization", expected=403)
@@ -1192,7 +1202,8 @@ def collaboration_after_restart():
     event, details = saved["event"], saved["details"]
     roster = request(path="invitations", query="?eventId="+event["id"])
     assert roster == {"responses":{OTHER:"accepted"},"emailDelivery":"unavailable"}
-    owned = request(query=RANGE+"&calendarId="+details["calendarId"])[0]
+    day = details["when"]["start"]
+    owned = request(query=week_of(day)+"&calendarId="+details["calendarId"])[0]
     assert owned["details"]["reminders"] == [5,30] and owned["details"]["attendees"] == details["attendees"]
     request(dict(operation="update", id=event["id"], revision=1, details=details), revision=1)
     assert request(path="invitations", actor=OTHER)[0]["response"] == "awaitingResponse"
@@ -1204,7 +1215,7 @@ def collaboration_after_restart():
     series_details = {**details, "repeat":{"frequency":"daily","interval":1,"end":{"kind":"count","count":2}}}
     series = request(dict(operation="create", details=series_details))
     variant = {**details, "attendees":[]}
-    request(dict(operation="update", id=series["id"], revision=1, scope="occurrence", occurrence="2026-12-08",
+    request(dict(operation="update", id=series["id"], revision=1, scope="occurrence", occurrence=day,
                  details=variant), revision=1, expected=400)
     request(dict(operation="delete", id=series["id"], revision=1), revision=1)
     print("PASS attendee and reminder persistence, recipient-only RSVP and replay, private redaction, revision reset and cancellation")

@@ -152,10 +152,33 @@ impl Room {
         Self(limit)
     }
 
+    pub(crate) fn left(&self) -> usize {
+        self.0
+    }
+
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), Fault> {
         self.0 = self.0.checked_sub(bytes).ok_or(TOO_LARGE)?;
         Ok(())
     }
+}
+
+struct Count(usize);
+
+impl io::Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The length of a value as JSON text, without holding the text.
+pub(crate) fn json_length(value: &impl Serialize) -> usize {
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value).map_or(usize::MAX / 4, |()| count.0)
 }
 
 struct Limited {

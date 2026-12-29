@@ -11,6 +11,7 @@
   import Invitations from './Invitations.svelte'
   import ImportCalendar from './ImportCalendar.svelte'
   import Subscriptions from './Subscriptions.svelte'
+  import OmittedCalendars from './OmittedCalendars.svelte'
   import Resources from './Resources.svelte'
   import ConnectedDevices from './ConnectedDevices.svelte'
   import MailScheduling from './MailScheduling.svelte'
@@ -19,7 +20,7 @@
   import type { Context } from './main'
   import {
     addDays, dateKey, days, interval, isAmbiguous, midnight, monthStart, moveMonth,
-    overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Reservation, type View
+    overlaps, slot, timedLayout, timezone, timezoneLabel, wallTime, weekStart, type Calendar, type Details, type Event, type Omissions, type Reservation, type View
   } from './dates'
 
   import { readEvents } from './range'
@@ -77,6 +78,7 @@
   let reminderEntries = $state<Event[]>([])
   let calendarOptions = $state(false)
   let pendingInvitations = $state<number>()
+  let moreInvitations = $state(false)
   let searchOpen = $state(false)
   let searchField = $state<HTMLInputElement>()
   let searchToggle = $state<HTMLElement>()
@@ -96,7 +98,10 @@
     pendingInvitations = undefined
     context.request<{response: string}[]>('/invitations', {signal: controller.signal})
       .then(items => {
-        if (!controller.signal.aborted) pendingInvitations = items.filter(item => item.response === 'awaitingResponse').length
+        if (controller.signal.aborted) return
+        pendingInvitations = items.filter(item => item.response === 'awaitingResponse').length
+        // The first page holds the 100 earliest invitations. There may be more.
+        moreInvitations = items.length === 100
       }).catch(() => {})
     return () => controller.abort()
   })
@@ -298,7 +303,13 @@
       }
     }
   }
-  let calendars = $state<Calendar[]>([])
+  let allCalendars = $state<Calendar[]>([])
+  // Calendars that others share and that the member has left out of their own views.
+  let leftOut = $derived(allCalendars.filter(calendar => calendar.hidden))
+  let calendars = $derived(allCalendars.filter(calendar => !calendar.hidden))
+  let omitted = $state<Omissions>({omitted: [], moreOmitted: false})
+  let leaving = $state(false)
+  let leaveError = $state('')
   let hidden = $state<string[]>([])
   let calendarEditor = $state(false)
   let sharingCalendar = $state<Calendar>()
@@ -345,11 +356,13 @@
     error = ''
     entries = []
     missingDays = []
+    omitted = {omitted: [], moreOmitted: false}
     readEvents<Event>(context.request, start, end, filter, reading.signal).then(
       result => {
         if (reading.signal.aborted) return
         entries = result.events
         missingDays = result.missing
+        omitted = result
       },
       failure => { if (!reading.signal.aborted) error = message(failure) }
     ).finally(() => { if (!reading.signal.aborted) loading = false })
@@ -375,11 +388,27 @@
     void calendarRefresh
     let current = true
     context.request<Calendar[]>('/calendars').then(
-      result => { if (current) calendars = result },
+      result => { if (current) allCalendars = result },
       failure => { if (current) calendarError = message(failure) }
     )
     return () => { current = false }
   })
+
+  async function leaveOut(calendarId: string, hidden: boolean) {
+    if (leaving) return
+    leaving = true
+    leaveError = ''
+    try {
+      await context.request('/shares/hidden', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ calendarId, hidden }) })
+      calendarRefresh++
+      revision++
+    } catch (failure) {
+      leaveError = message(failure)
+    } finally {
+      leaving = false
+    }
+  }
 
   function toggleCalendar(id: string) {
     hidden = hidden.includes(id) ? hidden.filter(value => value !== id) : [...hidden, id]
@@ -646,7 +675,7 @@
   <nav class="calendar-navigation" aria-label="Calendar navigation">
     <Button variant="tertiary" onclick={() => { calendarOptions = false; invitationInbox = true }}>
       <Icon name="inbox" /> Invitations
-      {#if pendingInvitations}<span class="count" aria-label={pendingInvitations + ' pending'}>{pendingInvitations}</span>{/if}
+      {#if pendingInvitations}<span class="count" aria-label={pendingInvitations + (moreInvitations ? ' or more' : '') + ' pending'}>{pendingInvitations}{moreInvitations ? '+' : ''}</span>{/if}
     </Button>
     <Button variant="tertiary" disabled={preferenceBusy} onclick={() => openSchedule(true)}>
       <Icon name="meeting" /> Find a meeting time
@@ -683,8 +712,23 @@
             {#if !calendar.readOnly && (calendar.access === 'owner' || calendar.access === 'manager')}
               <Button variant="tertiary" aria-label={'Share ' + calendar.name} onclick={() => { calendarOptions = false; sharingCalendar = calendar; sharingOpen = true }}>Share</Button>
             {/if}
+            {#if calendar.access !== 'owner'}
+              <Button variant="tertiary" disabled={leaving} aria-label={'Remove ' + calendar.name + ' from my calendars'}
+                onclick={() => leaveOut(calendar.id, true)}>Remove</Button>
+            {/if}
           </div>
         {/each}
+        {#if leaveError}<p role="alert">{leaveError}</p>{/if}
+        {#if leftOut.length}
+          <h2>Removed shared calendars</h2>
+          {#each leftOut as calendar (calendar.id)}
+            <div class="calendar-entry">
+              <span>{calendar.name}</span>
+              <Button variant="tertiary" disabled={leaving} aria-label={'Show ' + calendar.name + ' again'}
+                onclick={() => leaveOut(calendar.id, false)}>Show again</Button>
+            </div>
+          {/each}
+        {/if}
       </div>
 {/snippet}
 
@@ -735,6 +779,7 @@
     {#if missingDays.length}<p role="alert" class="fp-status" data-kind="error">
       Events that are too large to show together are missing on {missingDays.join(', ')}. Search for an event to see it.
     </p>{/if}
+    <OmittedCalendars {omitted} />
     {#if reservationError}<div role="alert" class="fp-status" data-kind="error">
       Reservations could not be loaded. <Button onclick={() => revision++}>Reload reservations</Button>
     </div>{/if}

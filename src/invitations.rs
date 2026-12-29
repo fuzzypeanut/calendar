@@ -13,7 +13,11 @@ use crate::{App, DENIED, Fault, INVALID, actor, capacity, event::Details, routes
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct InboxQuery {
     event_id: Option<Uuid>,
+    /// The date and event of the last invitation already read, as `2026-12-08/<event ID>`.
+    after: Option<String>,
 }
+
+const PAGE: i64 = 100;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +37,7 @@ pub(crate) async fn list(
 ) -> Result<Json<Value>, Fault> {
     let who = actor(&app, &headers).await?;
     if let Some(id) = query.event_id {
+        if query.after.is_some() { return Err(INVALID); }
         let responses: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT attendee_id,response FROM calendar_invitation_responses r
              JOIN calendar_events e USING (organization_id,owner_id)
@@ -46,16 +51,42 @@ pub(crate) async fn list(
         })));
     }
     let _slot = app.capacity.enter(who.sub, capacity::Lane::Small).await?;
+    let (date, id) = match &query.after {
+        Some(after) => {
+            let (date, id) = after.split_once('/').ok_or(INVALID)?;
+            let date: chrono::NaiveDate = date.parse().map_err(|_| INVALID)?;
+            (date.to_string(), id.parse().map_err(|_| INVALID)?)
+        }
+        None => (String::new(), Uuid::nil()),
+    };
+    // Past invitations are left out. A series is past when its last possible occurrence has ended. For a series that
+    // ends after a number of occurrences this is an upper bound (weekday patterns, skipped local times); a monthly or
+    // yearly one that starts after the 28th skips months, so it stays.
     let rows: Vec<(Uuid, i64, DbJson<Details>, String)> = sqlx::query_as(
         "SELECT e.id,e.revision,e.details || '{\"description\":\"\",\"location\":\"\"}',coalesce(r.response,'awaitingResponse') FROM calendar_events e
+         CROSS JOIN LATERAL (SELECT left(e.details#>>'{when,start}',10) COLLATE \"C\" AS day,
+             coalesce(upper(e.timed), upper(e.all_day)::timestamp AT TIME ZONE 'UTC') AS ends,
+             e.details->'repeat' AS rule) d
+         CROSS JOIN LATERAL (SELECT CASE d.rule->>'frequency'
+                 WHEN 'daily' THEN CASE WHEN jsonb_array_length(coalesce(d.rule->'weekdays','[]'))>0 THEN 7 ELSE 1 END
+                 WHEN 'weekly' THEN 7 WHEN 'monthly' THEN 31 ELSE 366 END * (d.rule->>'interval')::bigint AS step) s
+         CROSS JOIN LATERAL (SELECT least(e.recurrence_cutoff, (d.rule#>>'{end,date}')::date,
+             CASE WHEN d.rule#>>'{end,kind}'='count' AND (d.rule->>'frequency' IN ('daily','weekly') OR right(d.day,2)<='28')
+                 THEN d.day::date + ((d.rule#>>'{end,count}')::bigint * s.step * 103 / 100 + s.step)::int END) AS last) l
+         CROSS JOIN LATERAL (SELECT CASE WHEN d.rule IS NULL THEN d.ends
+             ELSE d.ends + make_interval(days => l.last - d.day::date) END AS at) finish
          LEFT JOIN calendar_invitation_responses r ON r.organization_id=e.organization_id AND r.owner_id=e.owner_id
              AND r.event_id=e.id AND r.attendee_id=$2 AND r.event_revision=e.revision
          WHERE e.organization_id=$1 AND e.owner_id<>$2 AND e.details ? 'attendees'
              AND e.details->'attendees' @> $3
-         ORDER BY e.id LIMIT 101",
+             AND (finish.at IS NULL OR finish.at > now() - interval '1 day'
+                 OR EXISTS (SELECT 1 FROM calendar_event_overrides o WHERE o.organization_id=e.organization_id
+                     AND o.owner_id=e.owner_id AND o.event_id=e.id
+                     AND coalesce(upper(o.timed), upper(o.all_day)::timestamp AT TIME ZONE 'UTC') > now() - interval '1 day'))
+             AND (d.day,e.id) > ($4,$5)
+         ORDER BY d.day,e.id LIMIT $6",
     ).bind(&who.organization_id).bind(who.sub)
-    .bind(json!([{"accountId":who.sub}])).fetch_all(&app.db).await?;
-    if rows.len() > 100 { return Err(routes::RESULT_LIMIT); }
+    .bind(json!([{"accountId":who.sub}])).bind(date).bind(id).bind(PAGE).fetch_all(&app.db).await?;
     let invitations: Vec<_> = rows.into_iter().filter_map(|(event_id,event_revision,details,response)| {
         let attendee = details.attendees.iter().find(|entry| entry.account_id == Some(who.sub))?;
         Some(Invitation {event_id,event_revision,title:details.invitation_title(who.sub).into(),

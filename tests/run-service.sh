@@ -40,7 +40,8 @@ target=()
 fixture() {
     local script=service
     if [[ "$1" == booking ]]; then script=resource_booking; shift; fi
-    if [[ "$1" == capacity ]]; then script=capacity; shift; fi
+    if [[ "$1" == capacity ]]; then script=capacity; fi
+    if [[ "$1" == limits ]]; then script=limits; shift; fi
     docker run --rm --network "$network" --user 999:999 "${target[@]}" -v "$root/client:/fixture" \
         -v "$PWD/tests:/tests:ro" "$python" python -B "/tests/$script.py" "$@"
 }
@@ -192,6 +193,7 @@ SQL
             [[ "$replies" == 3 ]]
             echo 'PASS three actor-attributed RSVP Audit records without attendee addresses'
         fi
+        if [[ "${CALENDAR_LIMIT_TEST:-0}" == 1 ]]; then source tests/limits.sh; fi
         if [[ "${CALENDAR_MAIL_TEST:-0}" == 1 ]]; then fixture mail-scheduling; fi
         if [[ "${CALENDAR_MEASURE:-0}" == 1 ]]; then
             compose exec -T postgres sh -ec 'export PGUSER=fp_calendar_m PGPASSWORD="$(cat /fixture/second-migration)"

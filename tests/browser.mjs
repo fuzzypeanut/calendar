@@ -104,6 +104,13 @@ const server = createServer(async (request, response) => {
           if (path === '/admin/resources' && !options?.method) return [...resources.values()]
           if (path.startsWith('/resources/availability?')) return []
           if (path.startsWith('/bookings?')) return [...reservations.values()]
+          if (path === '/shares/hidden') {
+            const {calendarId, hidden} = JSON.parse(options.body)
+            const {hidden: _, ...calendar} = calendars.get(calendarId)
+            calendars.set(calendarId, hidden ? {...calendar, hidden} : calendar)
+            window.omittedCalendars = (window.omittedCalendars ?? []).filter(item => item.calendarId !== calendarId)
+            return {calendarId, hidden}
+          }
           if (path === '/calendars') {
             if (!options?.method) return [...calendars.values()]
             const calendar = JSON.parse(options.body)
@@ -127,8 +134,13 @@ const server = createServer(async (request, response) => {
             window.importedInvitation = JSON.parse(options.body)
             return {applied:1}
           }
-          if (path.startsWith('/availability?')) return []
-          if (path === '/invitations') return []
+          const omissions = {omitted: window.omittedCalendars ?? [], moreOmitted: false}
+          if (path.startsWith('/availability?')) return {items: [], ...omissions}
+          if (path === '/invitations') return (window.invitations ?? []).slice(0, 100)
+          if (path.startsWith('/invitations?after=')) {
+            const after = decodeURIComponent(path.split('=')[1]).split('/')[1]
+            return window.invitations.slice(window.invitations.findIndex(item => item.eventId === after) + 1)
+          }
           if (path.startsWith('/invitations?')) return {responses:{},emailDelivery:'unavailable'}
           if (path.startsWith('/mail-scheduling?')) return {
             operations:[{operationId:'${mailOperation}',accountId:'${mailAccount}',method:'REQUEST',recipients:['someone@example.test'],
@@ -140,11 +152,12 @@ const server = createServer(async (request, response) => {
             const first = query.get('startDate'), last = query.get('endDate')
             const length = (Date.parse(last) - Date.parse(first)) / 86400000
             if (length > 3 || (first <= window.crowdedDay && last > window.crowdedDay)) throw Error('ANSWER_TOO_LARGE')
-            return [...entries.values()].filter(event => {
+            return {omitted:[], moreOmitted:false, items: [...entries.values()].filter(event => {
               const day = event.details.when.start.slice(0, 10)
               return day >= first && day < last
-            })
+            })}
           }
+          if (path.includes('omitted=true')) return {items: [...entries.values()], ...omissions}
           if (!options?.method) return [...entries.values()]
           if (!options.headers['Idempotency-Key']) throw Error('Missing request ID')
           const change = JSON.parse(options.body)
@@ -181,6 +194,7 @@ const server = createServer(async (request, response) => {
         }
       })
       window.readLastWrite = () => lastWrite
+      window.receiveCalendar = calendar => calendars.set(calendar.id, calendar)
     </script>`)
 })
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
@@ -528,6 +542,37 @@ try {
   assert.deepEqual(downloads, ['calendar-1-of-2.ics', 'calendar-2-of-2.ics'])
   await crowded.close()
   console.log('Calendar Chromium fixture passed reading a crowded range in parts and exporting in several files.')
+  // A crowded shared calendar is named, and the member can remove it and take it back.
+  const shared = await browser.newPage({ timezoneId: 'UTC', viewport: { width: 1280, height: 900 } })
+  shared.setDefaultTimeout(8000)
+  shared.on('pageerror', error => failures.push(error.message))
+  await shared.goto('http://127.0.0.1:' + server.address().port)
+  await shared.evaluate(() => {
+    const id = '6d7f4fe5-1c0f-4b4e-9b5c-0f3f0a2c9d11'
+    window.receiveCalendar({id, name:'Crowded team', color:'#23716c', access:'availability'})
+    window.omittedCalendars = [{calendarId:id, name:'Crowded team', reason:'events'}]
+    window.invitations = Array.from({length:130}, (_, index) => ({eventId:'event-' + index, eventRevision:1,
+      title:'Invitation ' + index, date:'2026-12-08', role:'required', response:'awaitingResponse'}))
+  })
+  await shared.getByRole('button', {name:'New calendar', exact:true}).click()
+  await shared.getByLabel('Calendar name').fill('Refresh')
+  await shared.getByRole('button', {name:'Save', exact:true}).click()
+  await shared.getByLabel('View', {exact:true}).selectOption('month')
+  const notice = shared.getByRole('status').filter({hasText:'Crowded team'})
+  await notice.waitFor()
+  await shared.getByRole('button', {name:'Remove Crowded team from my calendars'}).click()
+  await notice.waitFor({state:'detached'})
+  await shared.getByRole('button', {name:'Show Crowded team again'}).click()
+  await shared.getByRole('button', {name:'Remove Crowded team from my calendars'}).waitFor()
+  await shared.getByRole('button', {name:/Invitations/}).click()
+  const inbox = shared.getByRole('dialog', {name:'Invitations'})
+  await inbox.getByRole('heading', {name:'Invitation 99', exact:true}).waitFor()
+  assert.equal(await inbox.getByRole('heading', {name:/^Invitation \d/}).count(), 100)
+  await inbox.getByRole('button', {name:'Show more invitations'}).click()
+  await inbox.getByRole('heading', {name:'Invitation 129', exact:true}).waitFor()
+  assert.equal(await inbox.getByRole('button', {name:'Show more invitations'}).count(), 0)
+  await shared.close()
+  console.log('Calendar Chromium fixture passed a named crowded calendar, removing and restoring it, and further invitations.')
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
 } finally {

@@ -25,6 +25,8 @@ pub(crate) struct VisibleCalendar {
     access: crate::sharing::Access,
     #[serde(rename = "readOnly")]
     read_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hidden: bool,
 }
 
 pub(crate) async fn list(
@@ -34,22 +36,22 @@ pub(crate) async fn list(
     let who = actor(&app, &headers).await?;
     let mut tx = app.db.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
-    let grants = crate::sharing::received(&app, &mut tx, &who).await?;
-    let access = grants.into_iter().map(|grant| (grant.calendar_id, grant.access))
-        .collect::<std::collections::HashMap<_,_>>();
+    let received = crate::sharing::received(&app, &mut tx, &who).await?;
+    let hidden: std::collections::HashSet<Uuid> = received.hidden.iter().map(|grant| grant.calendar_id).collect();
+    let access = received.shown.into_iter().chain(received.surplus).chain(received.hidden)
+        .map(|grant| (grant.calendar_id, grant.access)).collect::<std::collections::HashMap<_,_>>();
     let calendars: Vec<Calendar> = sqlx::query_as(
         "SELECT id,name,color FROM calendars WHERE organization_id=$1 AND (owner_id=$2 OR id=ANY($3))
-         ORDER BY name,id LIMIT 201",
+         ORDER BY name,id",
     ).bind(&who.organization_id).bind(who.sub).bind(access.keys().copied().collect::<Vec<_>>())
      .fetch_all(&mut *tx).await?;
     let readonly: std::collections::HashSet<Uuid> = sqlx::query_scalar(
         "SELECT calendar_id FROM calendar_subscriptions WHERE organization_id=$1 AND owner_id=$2",
     ).bind(&who.organization_id).bind(who.sub).fetch_all(&mut *tx).await?.into_iter().collect();
     tx.commit().await?;
-    if calendars.len() > 200 { return Err(crate::routes::RESULT_LIMIT); }
     Ok(Json(calendars.into_iter().map(|calendar| {
         let level = access.get(&calendar.id).copied().unwrap_or(6);
-        Ok(VisibleCalendar { read_only: readonly.contains(&calendar.id), calendar, access: crate::sharing::Access::from_value(level)? })
+        Ok(VisibleCalendar { read_only: readonly.contains(&calendar.id), hidden: hidden.contains(&calendar.id), calendar, access: crate::sharing::Access::from_value(level)? })
     }).collect::<Result<Vec<_>, Fault>>()?))
 }
 

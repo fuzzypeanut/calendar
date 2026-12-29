@@ -11,7 +11,7 @@ use crate::{
     capacity::{Room, TOO_LARGE},
     event::{Bounds, Details},
     recurrence::{RepeatEnd, RepeatError},
-    routes::{Event, RESULT_LIMIT, Range, STALE, checked_bounds},
+    routes::{Event, Limits, RESULT_LIMIT, Range, STALE, checked_bounds},
 };
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -51,6 +51,7 @@ pub(crate) async fn append_occurrences(
     owner: Uuid,
     calendar: Option<Uuid>,
     range: &Range,
+    limits: &Limits,
     work: &mut usize,
     room: &mut Room,
     output: &mut Vec<Event>,
@@ -73,12 +74,13 @@ pub(crate) async fn append_occurrences(
          WHERE o.organization_id=$1 AND o.owner_id=$2 AND ($9::uuid IS NULL OR e.calendar_id=$9)
          AND ((o.occurrence_date BETWEEN $7 AND $8) OR
               o.timed && tstzrange($3,$4,'[)') OR o.all_day && daterange($5,$6,'[)'))
-         LIMIT 4001",
+         LIMIT $10",
     ).bind(&who.organization_id).bind(owner).bind(range.start).bind(range.end)
-     .bind(range.start_date).bind(range.end_date).bind(earliest).bind(through).bind(calendar).fetch(&mut *db);
+     .bind(range.start_date).bind(range.end_date).bind(earliest).bind(through).bind(calendar)
+     .bind(limits.exceptions as i64 + 1).fetch(&mut *db);
     let mut replaced = HashSet::new();
     while let Some(row) = overrides.try_next().await? {
-        if replaced.len() == 4000 {
+        if replaced.len() == limits.exceptions {
             return Err(RESULT_LIMIT);
         }
         replaced.insert((row.id, row.occurrence));
@@ -112,7 +114,7 @@ pub(crate) async fn append_occurrences(
         series.push(row);
     }
     drop(found);
-    if series.len() > 200 || output.len() > 2000 {
+    if series.len() > 200 || output.len() > limits.events {
         return Err(RESULT_LIMIT);
     }
     for series in series {
@@ -132,7 +134,7 @@ pub(crate) async fn append_occurrences(
                 let Ok(bounds) = occurrence.time_bounds() else {
                     return false;
                 };
-                if full || date < earliest || replaced.contains(&(series.id, date)) || output.len() > 2000 {
+                if full || date < earliest || replaced.contains(&(series.id, date)) || output.len() > limits.events {
                     return true;
                 }
                 let (start, end) = match bounds {
@@ -166,7 +168,7 @@ pub(crate) async fn append_occurrences(
         if full {
             return Err(TOO_LARGE);
         }
-        if output.len() > 2000 {
+        if output.len() > limits.events {
             return Err(RESULT_LIMIT);
         }
     }
