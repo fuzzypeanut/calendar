@@ -651,8 +651,19 @@ try {
     await guests.getByLabel('Title').fill(title)
     await guests.getByRole('button', {name:'More options'}).click()
   }
+  // The browser reports a closed dialog a moment after it is hidden. The Dialog of the design system closes again
+  // when that report arrives, also an editor that was opened in between, so the next step waits for the report.
+  await guests.evaluate(() => {
+    window.closings = 0
+    document.addEventListener('close', () => window.closings++, true)
+  })
+  let closings = 0
+  const closed = async () => {
+    await guests.waitForFunction(count => window.closings === count, ++closings)
+    assert.equal(await guests.locator('dialog[open]').count(), 0)
+  }
   const savedGuests = async (title, expected) => {
-    await guest.waitFor({state:'hidden'})
+    await closed()
     const {details} = await guests.evaluate(() => window.readLastWrite())
     assert.equal(details.title, title)
     assert.deepEqual((details.attendees ?? []).map(entry => entry.email), expected, title)
@@ -750,7 +761,7 @@ try {
   await reopen('Typed address')
   await guest.fill('stray@example.test')
   await guests.getByRole('button', {name:'Cancel', exact:true}).click()
-  await guest.waitFor({state:'hidden'})
+  await closed()
   await reopen('Second address')
   await guest.waitFor()
   assert.equal(await guest.inputValue(), '')
@@ -761,7 +772,7 @@ try {
   await guest.fill('Frank')
   guests.once('dialog', dialog => void dialog.accept())
   await guests.getByRole('button', {name:'Delete', exact:true}).click()
-  await guest.waitFor({state:'hidden'})
+  await closed()
   assert.equal(await guests.evaluate(() => window.readLastWrite().operation), 'delete')
   await guests.close()
   console.log('Calendar Chromium fixture passed text left in the attendee field: taken over or the save stops.')
