@@ -9,6 +9,9 @@
   let available = $state(false)
   let suggestions = $state<{name: string; email: string}[]>([])
   let issue = $state('')
+  let attempt = $state(0)
+  let field: HTMLInputElement
+  const issueId = $props.id()
   let responses = $state<Record<string, string>>({})
   let roster = $derived(attendees ?? [])
 
@@ -46,19 +49,38 @@
     return () => { clearTimeout(timer); request.abort() }
   })
 
+  function complete(email: string) {
+    return /^[^@\s,;<>"]+@[^@\s,;<>"]+$/.test(email) && email.length <= 254
+  }
+
+  function listed(email: string) {
+    return roster.some(entry => entry.email.toLowerCase() === email.toLowerCase())
+  }
+
   function add(email: string) {
     email = email.trim()
-    issue = ''
-    if (!/^[^@\s]+@[^@\s]+$/.test(email) || email.length > 254) {
-      issue = 'Enter an email address.'
-      return
-    }
-    if (roster.some(entry => entry.email.toLowerCase() === email.toLowerCase())) {
-      issue = 'This attendee is already listed.'
-      return
-    }
+    issue = !complete(email) ? 'Enter an email address.'
+      : listed(email) ? 'This attendee is already listed.'
+      : roster.length >= 50 ? 'An event can have at most 50 attendees.' : ''
+    if (issue) return
     attendees = [...roster, { email, role }]
     address = ''
+  }
+
+  // Called before the event is saved. Text left in the field is either taken over as an attendee, or it stops the
+  // save: the event must not be saved without the person whom the member typed.
+  export function takeOpenText() {
+    const email = address.trim()
+    if (email && !listed(email)) add(email)
+    else { address = ''; issue = '' }
+    if (!issue) return true
+    issue = complete(email)
+      ? 'The event is not saved yet. It already has 50 attendees, the most that an event can have. Remove an attendee or empty this field, then save again.'
+      : 'The event is not saved yet. This field still contains text that is not a complete email address. Complete the address'
+        + (available ? ', choose a contact' : '') + ' or empty the field, then save again.'
+    attempt++
+    field.focus()
+    return false
   }
 </script>
 
@@ -88,13 +110,15 @@
     {/if}
   {/each}
   <div class="row">
-    <label>Attendee email or name <input bind:value={address} maxlength="254" onkeydown={event => {
+    <label>Attendee email or name <input bind:this={field} bind:value={address} maxlength="254"
+      aria-invalid={issue ? 'true' : undefined} aria-describedby={issue ? issueId : undefined}
+      oninput={() => issue = ''} onkeydown={event => {
       if (event.key === 'Enter') { event.preventDefault(); add(address) }
     }} /></label>
     <label>Attendee role <select bind:value={role}><option value="required">Required</option><option value="optional">Optional</option></select></label>
     <Button disabled={roster.length >= 50 || !address.trim()} onclick={() => add(address)}>Add</Button>
   </div>
-  {#if issue}<p role="alert">{issue}</p>{/if}
+  {#key attempt}{#if issue}<p id={issueId} role="alert">{issue}</p>{/if}{/key}
   {#if suggestions.length}
     <ul aria-label="Contact suggestions">
       {#each suggestions as suggestion}

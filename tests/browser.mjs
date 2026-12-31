@@ -636,6 +636,146 @@ try {
   await strangeImport.locator('bdi').filter({hasText:markup}).waitFor()
   await onlyText(strange, 'the preview of an import')
   await strange.close()
+
+  // Text left in the attendee field must never be lost without a word when the event is saved.
+  const guests = await browser.newPage({ timezoneId: 'UTC', viewport: { width: 1280, height: 900 } })
+  guests.setDefaultTimeout(8000)
+  guests.on('pageerror', error => failures.push(error.message))
+  await guests.goto('http://127.0.0.1:' + server.address().port)
+  await guests.evaluate(() => window.setContactsBinding(true))
+  const guest = guests.getByLabel('Attendee email or name')
+  const saveGuests = guests.getByRole('button', {name:'Save', exact:true})
+  const frank = guests.getByRole('button', {name:'Frank Fixture · frank@example.test'})
+  const compose = async title => {
+    await guests.getByRole('button', {name:'New event', exact:true}).click()
+    await guests.getByLabel('Title').fill(title)
+    await guests.getByRole('button', {name:'More options'}).click()
+  }
+  // The browser reports a closed dialog a moment after it is hidden. The Dialog of the design system closes again
+  // when that report arrives, also an editor that was opened in between, so the next step waits for the report.
+  await guests.evaluate(() => {
+    window.closings = 0
+    document.addEventListener('close', () => window.closings++, true)
+  })
+  let closings = 0
+  const closed = async () => {
+    await guests.waitForFunction(count => window.closings === count, ++closings)
+    assert.equal(await guests.locator('dialog[open]').count(), 0)
+  }
+  const savedGuests = async (title, expected) => {
+    await closed()
+    const {details} = await guests.evaluate(() => window.readLastWrite())
+    assert.equal(details.title, title)
+    assert.deepEqual((details.attendees ?? []).map(entry => entry.email), expected, title)
+  }
+  const stopped = async (title, text) => {
+    const alert = guests.getByRole('alert').filter({hasText:'The event is not saved yet.'})
+    await alert.waitFor()
+    assert.equal(await alert.count(), 1)
+    assert.equal(await guest.inputValue(), text)
+    assert.equal(await guest.evaluate(field => field === document.activeElement), true, title + ': focus')
+    assert.equal(await guest.getAttribute('aria-invalid'), 'true')
+    assert.equal(await guest.evaluate(field => document.getElementById(field.getAttribute('aria-describedby'))?.textContent),
+      await alert.textContent())
+    assert.notEqual(await guests.evaluate(() => window.readLastWrite()?.details?.title), title)
+    return alert
+  }
+
+  await compose('Typed address')
+  await guest.fill('guest@example.test')
+  await guests.getByLabel('Attendee role').selectOption('optional')
+  await saveGuests.click()
+  await savedGuests('Typed address', ['guest@example.test'])
+  assert.equal(await guests.evaluate(() => window.readLastWrite().details.attendees[0].role), 'optional')
+
+  await compose('Second address')
+  await guest.fill('first@example.test')
+  await guest.press('Enter')
+  await guest.fill(' second@example.test ')
+  await saveGuests.click()
+  await savedGuests('Second address', ['first@example.test', 'second@example.test'])
+
+  await compose('Enter in another field')
+  await guest.fill('guest@example.test')
+  await guests.getByLabel('Location').press('Enter')
+  await savedGuests('Enter in another field', ['guest@example.test'])
+
+  await compose('Listed twice')
+  await guest.fill('guest@example.test')
+  await guest.press('Enter')
+  await guest.fill('GUEST@example.test')
+  await saveGuests.click()
+  await savedGuests('Listed twice', ['guest@example.test'])
+
+  await compose('Name with a suggestion')
+  await guest.fill('Frank')
+  await frank.waitFor()
+  await saveGuests.click()
+  const earlier = await (await stopped('Name with a suggestion', 'Frank')).elementHandle()
+  // A second attempt is announced again: the message is a new element.
+  await saveGuests.click()
+  await stopped('Name with a suggestion', 'Frank')
+  assert.equal(await earlier.evaluate(element => element.isConnected), false)
+  await guests.getByLabel('Location').press('Enter')
+  await stopped('Name with a suggestion', 'Frank')
+  await frank.click()
+  await guests.getByRole('alert').waitFor({state:'hidden'})
+  await saveGuests.click()
+  await savedGuests('Name with a suggestion', ['frank@example.test'])
+
+  for (const text of ['guest', 'guest@example.test, other', 'Frank <frank@example.test>', 'guest@example.test,']) {
+    await compose('Refused ' + text)
+    await guest.fill(text)
+    await guest.press('Enter')
+    await guests.getByRole('alert').filter({hasText:'Enter an email address.'}).waitFor()
+    await saveGuests.click()
+    await stopped('Refused ' + text, text)
+    await guest.fill('')
+    await guests.getByRole('alert').waitFor({state:'hidden'})
+    await saveGuests.click()
+    await savedGuests('Refused ' + text, [])
+  }
+
+  // A complete typed address wins over an open suggestion.
+  for (const [title, finish] of [['Enter', () => guest.press('Enter')],
+    ['Add', () => guests.getByRole('button', {name:'Add', exact:true}).click()], ['Save', () => {}]]) {
+    await compose('Open suggestion ' + title)
+    await guest.fill('k@example.test')
+    await frank.waitFor()
+    await finish()
+    await saveGuests.click()
+    await savedGuests('Open suggestion ' + title, ['k@example.test'])
+  }
+
+  await compose('Full list')
+  for (let index = 1; index <= 50; index++) { await guest.fill('g' + index + '@example.test'); await guest.press('Enter') }
+  await guest.fill('g51@example.test')
+  await saveGuests.click()
+  assert.match(await (await stopped('Full list', 'g51@example.test')).textContent(), /50 attendees/)
+  await guest.fill('')
+  await saveGuests.click()
+  await savedGuests('Full list', Array.from({length:50}, (_, index) => 'g' + (index + 1) + '@example.test'))
+
+  // The text of a cancelled editor does not reach the next event.
+  const reopen = title => guests.locator('button.event').filter({hasText:title}).first().press('Enter')
+  await reopen('Typed address')
+  await guest.fill('stray@example.test')
+  await guests.getByRole('button', {name:'Cancel', exact:true}).click()
+  await closed()
+  await reopen('Second address')
+  await guest.waitFor()
+  assert.equal(await guest.inputValue(), '')
+  await saveGuests.click()
+  await savedGuests('Second address', ['first@example.test', 'second@example.test'])
+  // Deleting does not ask for the text in the field.
+  await reopen('Second address')
+  await guest.fill('Frank')
+  guests.once('dialog', dialog => void dialog.accept())
+  await guests.getByRole('button', {name:'Delete', exact:true}).click()
+  await closed()
+  assert.equal(await guests.evaluate(() => window.readLastWrite().operation), 'delete')
+  await guests.close()
+  console.log('Calendar Chromium fixture passed text left in the attendee field: taken over or the save stops.')
   console.log('Calendar Chromium fixture passed markup in calendar names, events, invitations and an imported file: it stays text.')
   assert.deepEqual(failures, [])
   console.log('Calendar Chromium fixture passed navigation, event editing, drag, resize, responsive and dark layouts, recurrence, Contacts binding withdrawal, manual and suggested attendees, reminder selection and scheduling assistance.')
