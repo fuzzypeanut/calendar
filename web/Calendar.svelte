@@ -336,6 +336,9 @@
   let loading = $state(false)
   let error = $state('')
   let editorError = $state('')
+  let guests = $state<AttendeeEditor>()
+  // Text left in the attendee field belongs to one opened editor and must not reach the next event.
+  let editorOpened = $state(0)
   let revision = $state(0)
   let open = $state(false)
   let quick = $state<HTMLElement>()
@@ -471,6 +474,7 @@
 
   function create(day: string, minutes?: number, end?: number, allDay = false) {
     editing = undefined
+    editorOpened++
     customActors = ''
     scope = 'series'
     editorError = ''
@@ -508,6 +512,7 @@
       return
     }
     editing = event
+    editorOpened++
     editorError = ''
     requestBody = ''
     expanded = true
@@ -553,6 +558,7 @@
   }
 
   async function save(remove = false) {
+    if (!remove && guests && !guests.takeOpenText()) return
     busy = true
     editorError = ''
     try {
@@ -1015,7 +1021,9 @@
       <label>Description <textarea maxlength="8192" rows="4" bind:value={draft.description}></textarea></label>
       {#if !draft.calendarId || calendarNames.get(draft.calendarId)?.access === 'owner'}
         {#if scope !== 'occurrence'}
-          <AttendeeEditor {context} eventId={editing?.id} bind:attendees={draft.attendees} />
+          {#key editorOpened}
+            <AttendeeEditor bind:this={guests} {context} eventId={editing?.id} bind:attendees={draft.attendees} />
+          {/key}
           {#if editing && (editing.seriesDetails ?? editing.details).attendees?.length}
             <MailScheduling {context} event={editing} />
           {/if}
